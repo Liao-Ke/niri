@@ -26,8 +26,8 @@ use super::grid_overview::{
     GridTabTarget, MinimizedHighlightEntry,
 };
 use super::scrolling::{
-    Column, ColumnWidth, MoveTargets, ScrollDirection, ScrollingPart, ScrollingSpace,
-    ScrollingSpaceRenderElement,
+    Column, ColumnWidth, DeferredViewScroll, MoveTargets, ScrollDirection, ScrollingPart,
+    ScrollingSpace, ScrollingSpaceRenderElement, ViewScrollCheckpoint,
 };
 use super::shadow::Shadow;
 use super::tab_indicator::{TabIndicator, TabInfo};
@@ -134,6 +134,8 @@ pub struct Workspace<W: LayoutElement> {
 
     /// Grid overview state for this workspace.
     pub(super) grid_overview: Option<GridOverview<W>>,
+    /// 取消关闭的滚动起点属于工作区，不能随网格关闭动画结束而丢失。
+    pub(super) pending_grid_scroll: Option<DeferredViewScroll>,
     /// What the grid overview showed when it last closed, for the next one to pick up from.
     last_grid_layout: Option<GridLayout<W>>,
 
@@ -314,6 +316,7 @@ impl<W: LayoutElement> Workspace<W> {
             name: config.map(|c| c.name.0),
             layout_config,
             grid_overview: None,
+            pending_grid_scroll: None,
             last_grid_layout: None,
             id: WorkspaceId::next(),
         }
@@ -378,6 +381,7 @@ impl<W: LayoutElement> Workspace<W> {
             name: config.map(|c| c.name.0),
             layout_config,
             grid_overview: None,
+            pending_grid_scroll: None,
             last_grid_layout: None,
             id: WorkspaceId::next(),
         }
@@ -788,7 +792,7 @@ impl<W: LayoutElement> Workspace<W> {
 
     pub fn activate_grid_focused_window(&mut self) -> Option<W::Id> {
         let id = self.grid_focused_window_id()?;
-        self.activate_window_from_grid(&id).then_some(id)
+        self.confirm_grid_window(&id).then_some(id)
     }
 
     pub(super) fn activate_grid_focused_window_before_close(&mut self) -> bool {
@@ -806,7 +810,7 @@ impl<W: LayoutElement> Workspace<W> {
         if !self.set_grid_focus_for_window(&id) {
             return false;
         }
-        if !self.activate_window_from_grid(&id) {
+        if !self.confirm_grid_window(&id) {
             return false;
         }
 
@@ -863,17 +867,23 @@ impl<W: LayoutElement> Workspace<W> {
     /// window, activating it first lets the scrolling layout pick the neighbour as it does when an
     /// active window closes. A minimized window can't be activated without restoring it, so its
     /// grid successor is returned instead, for the caller to focus after the removal.
-    pub(super) fn prepare_grid_focus_for_removal(&mut self, window: &W::Id) -> Option<W::Id> {
+    pub(super) fn prepare_grid_focus_for_removal(
+        &mut self,
+        window: &W::Id,
+    ) -> (Option<W::Id>, Option<ViewScrollCheckpoint>) {
         if !self.is_grid_overview_open() || self.grid_focused_window_id().as_ref() != Some(window) {
-            return None;
+            return (None, None);
         }
 
         if self.has_minimized_window(window) {
-            return self.grid_focus_successor(window);
+            return (self.grid_focus_successor(window), None);
         }
 
-        self.activate_window_from_grid(window);
-        None
+        let scroll = self.grid_scroll_checkpoint();
+        (
+            None,
+            self.activate_window_from_grid(window).then_some(scroll),
+        )
     }
 
     /// The window whose cell should take the grid focus when the focused `window` goes away.
@@ -4403,6 +4413,29 @@ impl<W: LayoutElement> Workspace<W> {
         } else {
             false
         }
+    }
+
+    /// 确认网格选区时才记账，编辑或移除窗口前的临时激活由调用方在操作结束后处理。
+    pub(super) fn confirm_grid_window(&mut self, window: &W::Id) -> bool {
+        let scroll = self.grid_scroll_checkpoint();
+        let activated = self.activate_window_from_grid(window);
+        if activated {
+            self.finish_grid_scroll(scroll);
+        }
+        activated
+    }
+
+    /// 延续取消关闭留下的起点，但不覆盖期间新发生的滚动。
+    pub(super) fn grid_scroll_checkpoint(&self) -> ViewScrollCheckpoint {
+        self.pending_grid_scroll
+            .and_then(|pending| self.scrolling.resume_view_scroll(pending))
+            .unwrap_or_else(|| self.scrolling.view_scroll_checkpoint())
+    }
+
+    /// 同步网格操作完成后只发布最终位置，清除已消费的预览记录。
+    pub(super) fn finish_grid_scroll(&mut self, scroll: ViewScrollCheckpoint) {
+        self.pending_grid_scroll = None;
+        self.scrolling.finish_view_scroll(scroll);
     }
 
     pub fn activate_window(&mut self, window: &W::Id) -> bool {

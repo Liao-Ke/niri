@@ -1829,6 +1829,11 @@ pub struct WindowLayout {
     /// column is at index 1. This is consistent with [`Action::FocusColumn`] and
     /// [`Action::FocusWindowInColumn`].
     pub pos_in_scrolling_layout: Option<(usize, usize)>,
+    /// 此平铺空间的视口横移标记；首次滚动前序号为 0，非平铺窗口为 None。
+    ///
+    /// 同一工作区的平铺窗口共享此值；缺少该字段的旧消息按 None 读取。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrolling_view: Option<ScrollingView>,
     /// Size of the tile this window is in, including decorations like borders.
     pub tile_size: (f64, f64),
     /// Size of the window's visual geometry itself.
@@ -1848,6 +1853,18 @@ pub struct WindowLayout {
     /// the distance from the corner of the black backdrop to the corner of the (centered) window
     /// contents.
     pub window_offset_in_tile: (f64, f64),
+}
+
+/// 平铺空间的视口横移标记，不随动画帧更新。
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct ScrollingView {
+    /// 仅在同一工作区、同一 niri 进程内比较的单调滚动序号。
+    pub revision: u64,
+    /// 滚动目标列；序号为 0 时为活动可见列，无可见列时为 1。
+    ///
+    /// 沿用 pos_in_scrolling_layout 的 1 起始公开列号。
+    pub target_column: usize,
 }
 
 /// Output configuration change result.
@@ -2567,6 +2584,57 @@ fn default_position_change() -> PositionChange {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_layout_scrolling_view_serde_compatibility() {
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct LegacyWindowLayout {
+            pos_in_scrolling_layout: Option<(usize, usize)>,
+            tile_size: (f64, f64),
+            window_size: (i32, i32),
+            tile_pos_in_workspace_view: Option<(f64, f64)>,
+            window_offset_in_tile: (f64, f64),
+        }
+
+        let legacy = LegacyWindowLayout {
+            pos_in_scrolling_layout: Some((2, 1)),
+            tile_size: (640., 720.),
+            window_size: (640, 720),
+            tile_pos_in_workspace_view: None,
+            window_offset_in_tile: (0., 0.),
+        };
+        let legacy_json = serde_json::to_value(&legacy).unwrap();
+        let mut layout: WindowLayout = serde_json::from_value(legacy_json.clone()).unwrap();
+        assert_eq!(layout.scrolling_view, None);
+        assert_eq!(serde_json::to_value(&layout).unwrap(), legacy_json);
+
+        layout.scrolling_view = Some(ScrollingView {
+            revision: 42,
+            target_column: 2,
+        });
+        let new_json = serde_json::to_value(&layout).unwrap();
+        assert_eq!(
+            new_json["scrolling_view"],
+            serde_json::json!({ "revision": 42, "target_column": 2 })
+        );
+        assert_eq!(
+            serde_json::from_value::<WindowLayout>(new_json.clone()).unwrap(),
+            layout
+        );
+        assert_eq!(
+            serde_json::from_value::<LegacyWindowLayout>(new_json).unwrap(),
+            legacy
+        );
+
+        let mut null_json = legacy_json;
+        null_json["scrolling_view"] = serde_json::Value::Null;
+        assert_eq!(
+            serde_json::from_value::<WindowLayout>(null_json)
+                .unwrap()
+                .scrolling_view,
+            None
+        );
+    }
 
     #[test]
     fn parse_size_change() {

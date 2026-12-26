@@ -17,6 +17,7 @@ use super::*;
 
 mod animations;
 mod fullscreen;
+mod scrolling_view;
 
 impl<W: LayoutElement> Default for Layout<W> {
     fn default() -> Self {

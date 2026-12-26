@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use niri_config::utils::MergeWith as _;
 use niri_config::{CenterFocusedColumn, PresetSize, Struts};
-use niri_ipc::{ColumnDisplay, SizeChange, WindowLayout};
+use niri_ipc::{ColumnDisplay, ScrollingView, SizeChange, WindowLayout};
 use ordered_float::NotNan;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::utils::{Logical, Point, Rectangle, Scale, Serial, Size};
@@ -32,6 +32,20 @@ use crate::window::ResolvedWindowRules;
 /// Amount of touchpad movement to scroll the view for the width of one working area.
 const VIEW_GESTURE_WORKING_AREA_MOVEMENT: f64 = 1200.;
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ViewScrollCheckpoint {
+    column: Option<ColumnId>,
+    offset: f64,
+    position: f64,
+    marker: Option<ScrollingView>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DeferredViewScroll {
+    before: ViewScrollCheckpoint,
+    preview: ViewScrollCheckpoint,
+}
+
 /// A scrollable-tiling space for windows.
 #[derive(Debug)]
 pub struct ScrollingSpace<W: LayoutElement> {
@@ -53,6 +67,9 @@ pub struct ScrollingSpace<W: LayoutElement> {
     /// with this view offset (rather than added as a constant elsewhere in the code). This allows
     /// for natural handling of fullscreen windows, which must ignore work area padding.
     view_offset: ViewOffset,
+
+    /// 同一平铺空间共享的最近一次有效横移标记，首次横移前为空。
+    scrolling_view: Option<ScrollingView>,
 
     /// Whether to activate the previous, rather than the next, column upon column removal.
     ///
@@ -387,6 +404,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             active_column_idx: 0,
             interactive_resize: None,
             view_offset: ViewOffset::Static(0.),
+            scrolling_view: None,
             activate_prev_column_on_removal: None,
             view_offset_to_restore: None,
             view_offset_before_full_width: None,
@@ -1062,6 +1080,16 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         let offset_delta = old_col_x - new_col_x;
         self.view_offset.offset(offset_delta);
 
+        if self.apply_view_offset_animation(new_view_offset, config) {
+            self.record_view_scroll(idx);
+        }
+    }
+
+    fn apply_view_offset_animation(
+        &mut self,
+        new_view_offset: f64,
+        config: niri_config::Animation,
+    ) -> bool {
         let pixel = 1. / self.scale;
 
         // If our view offset is already this or animating towards this, we don't need to do
@@ -1070,7 +1098,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         if to_diff.abs() < pixel {
             // Correct for any inaccuracy.
             self.view_offset.offset(to_diff);
-            return;
+            return false;
         }
 
         match &mut self.view_offset {
@@ -1095,6 +1123,91 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                 ));
             }
         }
+        true
+    }
+
+    /// 记下稳定目标，手势中的瞬时位置和动画进度不参与滚动判断。
+    pub(super) fn view_scroll_checkpoint(&self) -> ViewScrollCheckpoint {
+        ViewScrollCheckpoint {
+            column: self.active_column().map(Column::id),
+            offset: self.view_offset.stationary(),
+            position: self.stationary_view_pos(),
+            marker: self.scrolling_view,
+        }
+    }
+
+    /// 网格操作可能先临时激活目标列，再移走它。只发布整次操作的最终滚动。
+    pub(super) fn finish_view_scroll(&mut self, checkpoint: ViewScrollCheckpoint) {
+        self.scrolling_view = checkpoint.marker;
+        self.record_view_scroll_displacement(self.view_scroll_displacement(checkpoint));
+    }
+
+    /// 关闭预览先摆好窗口，标记等手势确认关闭后再发布。
+    pub(super) fn defer_view_scroll(
+        &mut self,
+        before: ViewScrollCheckpoint,
+    ) -> Option<DeferredViewScroll> {
+        let recorded = self.scrolling_view != before.marker;
+        self.scrolling_view = before.marker;
+        recorded.then(|| DeferredViewScroll {
+            before,
+            preview: self.view_scroll_checkpoint(),
+        })
+    }
+
+    /// 预览列必须仍存在且视口未变，避免清空工作区后复用旧列的滚动起点。
+    pub(super) fn resume_view_scroll(
+        &self,
+        pending: DeferredViewScroll,
+    ) -> Option<ViewScrollCheckpoint> {
+        (self.scrolling_view == pending.preview.marker
+            && self
+                .columns
+                .iter()
+                .any(|column| Some(column.id()) == pending.preview.column)
+            && self.view_scroll_displacement(pending.preview) == 0.)
+            .then_some(pending.before)
+    }
+
+    fn view_scroll_displacement(&self, checkpoint: ViewScrollCheckpoint) -> f64 {
+        // 以原列的当前位置重建起点，排除取消预览期间删列引起的原点变化。
+        if self.active_column().map(Column::id) == checkpoint.column {
+            self.view_offset.stationary() - checkpoint.offset
+        } else {
+            let previous_position = self
+                .columns
+                .iter()
+                .position(|column| Some(column.id()) == checkpoint.column)
+                .map_or(checkpoint.position, |idx| {
+                    self.column_x(idx) + checkpoint.offset
+                });
+            self.stationary_view_pos() - previous_position
+        }
+    }
+
+    fn record_view_scroll_displacement(&mut self, displacement: f64) {
+        // 分数缩放下的浮点相减可能将一个物理像素算成略小于 1。
+        const PHYSICAL_PIXEL_EPSILON: f64 = 1e-9;
+        let distance = displacement.abs() * self.scale;
+        if distance >= 1. - PHYSICAL_PIXEL_EPSILON {
+            self.record_view_scroll(self.active_column_idx);
+        }
+    }
+
+    fn record_view_scroll(&mut self, idx: usize) {
+        if !self.columns.get(idx).is_some_and(Column::has_visible_tiles) {
+            return;
+        }
+
+        let revision = self.scrolling_view.map_or(1, |view| view.revision + 1);
+        let target_column = self.columns[..=idx]
+            .iter()
+            .filter(|col| col.has_visible_tiles())
+            .count();
+        self.scrolling_view = Some(ScrollingView {
+            revision,
+            target_column,
+        });
     }
 
     fn animate_view_offset_to_column_centered(
@@ -1958,7 +2071,6 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             self.active_column_idx = idx;
             self.view_offset_before_full_width = None;
         }
-
         self.activate_prev_column_on_removal = None;
         self.view_offset_to_restore = None;
         self.interactive_resize = None;
@@ -3246,6 +3358,10 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         self.column_x(self.active_column_idx) + self.view_offset.target()
     }
 
+    fn stationary_view_pos(&self) -> f64 {
+        self.column_x(self.active_column_idx) + self.view_offset.stationary()
+    }
+
     // HACK: pass a self.data iterator in manually as a workaround for the lack of method partial
     // borrowing. Note that this method's return value does not borrow the entire &Self!
     fn column_xs(&self, data: impl Iterator<Item = ColumnData>) -> impl Iterator<Item = f64> {
@@ -3408,8 +3524,20 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         let view = Rectangle::from_size(self.view_size);
         // Use the stationary view offset, consistent with how moving floating windows doesn't spam
         // the IPC in progress.
-        let view_pos = self.column_x(self.active_column_idx) + self.view_offset.stationary();
+        let view_pos = self.stationary_view_pos();
 
+        let scrolling_view = Some(self.scrolling_view.unwrap_or_else(|| {
+            ScrollingView {
+                revision: 0,
+                target_column: self
+                    .columns
+                    .iter()
+                    .take(self.active_column_idx + 1)
+                    .filter(|col| col.has_visible_tiles())
+                    .count()
+                    .max(1),
+            }
+        }));
         // External consumers see the interactive world: placeholder columns take no column
         // number, minimized windows report no position.
         let mut interactive_col_idx = 0;
@@ -3445,6 +3573,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
 
                     let mut layout = WindowLayout {
                         pos_in_scrolling_layout,
+                        scrolling_view,
                         tile_pos_in_workspace_view: Some(pos.into()),
                         ..tile.ipc_layout_template()
                     };
@@ -4268,6 +4397,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         let velocity = gesture.tracker.velocity() * norm_factor;
         let pos = gesture.tracker.pos() * norm_factor;
         let current_view_offset = pos + gesture.delta_from_tracker;
+        let stationary_view_offset = gesture.stationary_view_offset;
 
         if self.columns.is_empty() {
             self.view_offset = ViewOffset::Static(current_view_offset);
@@ -4285,6 +4415,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         let target_view_offset = end_pos + gesture.delta_from_tracker;
 
         let active_col_x = self.column_x(self.active_column_idx);
+        let stationary_view_pos = active_col_x + stationary_view_offset;
         let current_view_pos = active_col_x + current_view_offset;
         let target_view_pos = active_col_x + target_view_offset;
 
@@ -4582,7 +4713,14 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         ));
 
         // HACK: deal with things like snapping to the right edge of a larger-than-view window.
-        self.animate_view_offset_to_column(None, new_col_idx, None);
+        let corrected_offset = self.compute_new_view_offset_for_column(None, new_col_idx, None);
+        self.apply_view_offset_animation(
+            corrected_offset,
+            self.options.animations.horizontal_view_movement.0,
+        );
+
+        // 手势只在吸附矫正完成后按最终视口记账。
+        self.record_view_scroll_displacement(self.stationary_view_pos() - stationary_view_pos);
 
         true
     }

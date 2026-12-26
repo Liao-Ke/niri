@@ -871,6 +871,7 @@ fn print_window(window: &Window) {
         window_size,
         tile_pos_in_workspace_view,
         window_offset_in_tile,
+        ..
     } = window.layout;
 
     println!("  Layout:");
