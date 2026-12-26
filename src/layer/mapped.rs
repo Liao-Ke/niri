@@ -158,6 +158,13 @@ impl MappedLayer {
     }
 
     pub fn place_within_backdrop(&self) -> bool {
+        if self.surface.layer() == Layer::Background
+            && super::WorkspaceBackground::from_namespace(self.surface.namespace())
+                != super::WorkspaceBackground::Shared
+        {
+            return false;
+        }
+
         if !self.rules.place_within_backdrop {
             return false;
         }

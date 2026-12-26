@@ -1916,6 +1916,9 @@ pub struct Workspace {
     pub is_focused: bool,
     /// Id of the active window on this workspace, if any.
     pub active_window_id: Option<u64>,
+    /// 此工作区专用的 Background layer namespace；旧版服务端不提供此字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_namespace: Option<String>,
 }
 
 /// Configured keyboard layouts.
@@ -2584,6 +2587,75 @@ fn default_position_change() -> PositionChange {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_background_namespace_serde_compatibility() {
+        use crate::state::{EventStreamStatePart as _, WorkspacesState};
+
+        let legacy = serde_json::json!({
+            "id": 42,
+            "idx": 1,
+            "name": null,
+            "output": "DP-1",
+            "is_urgent": false,
+            "is_active": true,
+            "is_focused": true,
+            "active_window_id": null
+        });
+        let mut workspace: Workspace = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(workspace.background_namespace, None);
+        assert_eq!(serde_json::to_value(&workspace).unwrap(), legacy);
+
+        workspace.background_namespace = Some("dms-niri-parallax-workspace-42".into());
+        let encoded = serde_json::to_value(&workspace).unwrap();
+        assert_eq!(
+            serde_json::from_value::<Workspace>(encoded.clone()).unwrap(),
+            workspace
+        );
+        assert_eq!(
+            encoded["background_namespace"],
+            "dms-niri-parallax-workspace-42"
+        );
+
+        let event = Event::WorkspacesChanged {
+            workspaces: vec![workspace],
+        };
+        let mut state = WorkspacesState::default();
+        state.apply(event.clone());
+        state.apply(Event::WorkspaceActivated {
+            id: 42,
+            focused: true,
+        });
+        state.apply(Event::WorkspaceActiveWindowChanged {
+            workspace_id: 42,
+            active_window_id: Some(9),
+        });
+        assert_eq!(
+            state.workspaces[&42].background_namespace.as_deref(),
+            Some("dms-niri-parallax-workspace-42")
+        );
+        let mut replicated = WorkspacesState::default();
+        for event in state.replicate() {
+            replicated.apply(event);
+        }
+        assert_eq!(replicated.workspaces, state.workspaces);
+        state.apply(Event::WorkspacesChanged { workspaces: vec![] });
+        assert!(state.workspaces.is_empty());
+        let decoded: Event = serde_json::from_value(serde_json::to_value(&event).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(decoded).unwrap(),
+            serde_json::to_value(event).unwrap()
+        );
+
+        let mut null = legacy;
+        null["background_namespace"] = serde_json::Value::Null;
+        assert_eq!(
+            serde_json::from_value::<Workspace>(null)
+                .unwrap()
+                .background_namespace,
+            None
+        );
+    }
 
     #[test]
     fn window_layout_scrolling_view_serde_compatibility() {

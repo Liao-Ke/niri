@@ -14,6 +14,7 @@ use smithay::output::{Mode, PhysicalProperties, Subpixel};
 use smithay::utils::Rectangle;
 
 use super::*;
+use crate::render_helpers::{RenderIntent, RenderTarget};
 
 mod animations;
 mod fullscreen;
@@ -47,6 +48,7 @@ struct TestWindowInner {
     preferred_scale: Cell<Option<f64>>,
     animate_next_configure: Cell<bool>,
     animation_snapshot: RefCell<Option<LayoutElementRenderSnapshot>>,
+    render_passes: RefCell<Vec<(RenderTarget, RenderIntent)>>,
     rules: ResolvedWindowRules,
 }
 
@@ -102,6 +104,7 @@ impl TestWindow {
             preferred_scale: Cell::new(None),
             animate_next_configure: Cell::new(false),
             animation_snapshot: RefCell::new(None),
+            render_passes: RefCell::default(),
             rules: params.rules.unwrap_or_default(),
         }))
     }
@@ -177,6 +180,20 @@ impl LayoutElement for TestWindow {
 
     fn is_in_input_region(&self, _point: Point<f64, Logical>) -> bool {
         false
+    }
+
+    fn render_normal<R: NiriRenderer>(
+        &self,
+        ctx: RenderCtx<R>,
+        _location: Point<f64, Logical>,
+        _scale: Scale<f64>,
+        _alpha: f32,
+        _push: &mut dyn FnMut(LayoutElementRenderElement<R>),
+    ) {
+        self.0
+            .render_passes
+            .borrow_mut()
+            .push((ctx.target, ctx.intent));
     }
 
     fn request_size(
@@ -326,6 +343,54 @@ impl LayoutElement for TestWindow {
 
     fn set_minimized(&mut self, minimized: bool) {
         self.0.is_minimized.set(minimized);
+    }
+}
+
+#[test]
+fn unmap_snapshot_separates_window_and_background_targets() {
+    let mut backend = crate::backend::Headless::new();
+    backend.add_renderer().unwrap();
+    let window = TestWindow::new(TestWindowParams::new(1));
+    let mut tile = Tile::new(
+        window.clone(),
+        (100., 200.).into(),
+        1.,
+        Clock::with_time(Duration::ZERO),
+        Rc::default(),
+    );
+    let mut xray = Xray::new();
+    for (has_xray, protected_background) in [(true, true), (true, false), (false, false)] {
+        backend
+            .with_primary_renderer(|renderer| {
+                tile.store_unmap_snapshot_if_empty(
+                    renderer,
+                    has_xray.then_some(&mut xray),
+                    protected_background,
+                    XrayPos::default(),
+                );
+            })
+            .unwrap();
+        let snapshot = tile.take_unmap_snapshot().unwrap();
+        assert_eq!(
+            snapshot.render.contents_with_blocked_out_bg.is_some(),
+            protected_background
+        );
+        let output = RenderIntent::UnmapSnapshot {
+            background_target: RenderTarget::Output,
+        };
+        let capture = RenderIntent::UnmapSnapshot {
+            background_target: if protected_background {
+                RenderTarget::Screencast
+            } else {
+                RenderTarget::Output
+            },
+        };
+        let mut expected = vec![(RenderTarget::Output, output)];
+        if protected_background {
+            expected.push((RenderTarget::Output, capture));
+        }
+        expected.push((RenderTarget::Screencast, capture));
+        assert_eq!(window.0.render_passes.take(), expected);
     }
 }
 

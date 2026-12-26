@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use anyhow::Context as _;
 use glam::{Mat3, Vec2};
@@ -8,18 +8,18 @@ use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::utils::{
     Relocate, RelocateRenderElement, RescaleRenderElement,
 };
-use smithay::backend::renderer::element::{Kind, RenderElement};
+use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture, Uniform};
 use smithay::backend::renderer::Texture;
 use smithay::utils::{Logical, Point, Rectangle, Scale, Size, Transform};
 use smithay::wayland::compositor::{Blocker, BlockerState};
 
+use super::tile::TileRenderSnapshot;
 use crate::animation::{Animation, Clock};
 use crate::niri_render_elements;
 use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::shader_element::ShaderRenderElement;
 use crate::render_helpers::shaders::{mat3_uniform, ProgramType, Shaders};
-use crate::render_helpers::snapshot::RenderSnapshot;
 use crate::render_helpers::texture::{TextureBuffer, TextureRenderElement};
 use crate::render_helpers::{render_to_encompassing_texture, RenderCtx, RenderTarget};
 use crate::utils::transaction::TransactionBlocker;
@@ -40,6 +40,9 @@ pub struct ClosingWindow {
 
     /// Where the window should be blocked out from.
     block_out_from: Option<BlockOutFrom>,
+
+    capture_protection: Option<Weak<()>>,
+    skip_capture_from: Option<BlockOutFrom>,
 
     /// Size of the window geometry.
     geo_size: Size<f64, Logical>,
@@ -101,9 +104,9 @@ impl ClosingWindow {
         self.pos
     }
 
-    pub fn new<E: RenderElement<GlesRenderer>>(
+    pub fn new(
         renderer: &mut GlesRenderer,
-        snapshot: RenderSnapshot<E, E>,
+        snapshot: TileRenderSnapshot,
         scale: Scale<f64>,
         geo_size: Size<f64, Logical>,
         pos: Point<f64, Logical>,
@@ -111,11 +114,16 @@ impl ClosingWindow {
         anim: Animation,
     ) -> anyhow::Result<Self> {
         let _span = tracy_client::span!("ClosingWindow::new");
+        let TileRenderSnapshot {
+            render: snapshot,
+            capture_protection,
+            skip_capture_from,
+        } = snapshot;
         let snapshot_size: Size<f64, Logical> =
             Size::from((snapshot.size.w.max(1.), snapshot.size.h.max(1.)));
         let snapshot_scale = (geo_size.w / snapshot_size.w).max(0.);
 
-        let mut render_to_texture = |elements: Vec<E>| -> anyhow::Result<_> {
+        let mut render_to_texture = |elements: Vec<_>| -> anyhow::Result<_> {
             let elements: Vec<_> = elements
                 .into_iter()
                 .map(|elem| {
@@ -166,6 +174,8 @@ impl ClosingWindow {
             buffer_with_blocked_out_bg,
             blocked_out_buffer,
             block_out_from: snapshot.block_out_from,
+            capture_protection,
+            skip_capture_from,
             geo_size,
             pos,
             move_x: None,
@@ -233,6 +243,17 @@ impl ClosingWindow {
         view_rect: Rectangle<f64, Logical>,
         scale: Scale<f64>,
     ) -> Option<ClosingWindowRenderElement> {
+        // 遮挡规则变化后，捕获帧须跳过按旧规则生成的关闭动画。
+        if ctx.target != RenderTarget::Output {
+            let stale_background = self.capture_protection.as_ref().is_some_and(|token| {
+                ctx.xray
+                    .is_none_or(|xray| !xray.matches_capture_protection(token))
+            });
+            if stale_background || ctx.target.should_block_out(self.skip_capture_from) {
+                return None;
+            }
+        }
+
         let (buffer, offset) = if ctx.target.should_block_out(self.block_out_from) {
             let (buffer, offset) = self.blocked_out_buffer.as_ref()?;
             (buffer, *offset)

@@ -102,6 +102,10 @@ pub enum RenderTarget {
 pub enum RenderIntent {
     Normal,
     PickerPreview,
+    /// 关闭动画快照可分别选择窗口内容与背景的遮挡规则。
+    UnmapSnapshot {
+        background_target: RenderTarget,
+    },
 }
 
 /// Buffer with location, src and dst.

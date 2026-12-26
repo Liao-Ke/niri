@@ -158,7 +158,7 @@ use crate::input::{
 };
 use crate::ipc::server::IpcServer;
 use crate::layer::mapped::LayerSurfaceRenderElement;
-use crate::layer::MappedLayer;
+use crate::layer::{MappedLayer, WorkspaceBackground};
 use crate::layout::tile::TileRenderElement;
 use crate::layout::workspace::{Workspace, WorkspaceId};
 use crate::layout::{
@@ -3072,13 +3072,12 @@ impl State {
                     xray: None,
                 };
 
-                self.niri.fill_xray_elements(ctx.r(), output);
+                let has_blocked_out = self.niri.fill_xray_elements(ctx.r(), output);
 
                 // If any background layer has block_out_from, also fill the Screencast xray
                 // buffer so the unmap snapshot can render a buffer with blocked-out background.
                 //
                 // This will be used in Tile::render_snapshot().
-                let has_blocked_out = self.niri.has_blocked_out_background_layers(output);
                 if has_blocked_out {
                     let screencast_ctx = RenderCtx {
                         target: RenderTarget::Screencast,
@@ -4344,7 +4343,10 @@ impl Niri {
     }
 
     pub fn remove_output(&mut self, output: &Output) {
+        // 图层销毁可能晚于输出移除，需在还能定位图层时清理登记。
         for layer in layer_map_for_output(output).layers() {
+            self.mapped_layer_surfaces.remove(layer);
+            self.unmapped_layer_surfaces.remove(layer.wl_surface());
             layer.layer_surface().send_close();
         }
 
@@ -4688,7 +4690,13 @@ impl Niri {
                     layer_pos_within_output += mapped.bob_offset();
 
                     // Background and bottom layers move together with the workspaces.
-                    let (_, geo) = mon.workspace_under(pos_within_output)?;
+                    let (workspace, geo) = mon.workspace_under(pos_within_output)?;
+                    if layer == Layer::Background
+                        && !WorkspaceBackground::from_namespace(layer_surface.namespace())
+                            .visible_on(Some(workspace.id().get()), false)
+                    {
+                        return None;
+                    }
                     layer_pos_within_output += geo.loc;
 
                     let surface_type = WindowSurfaceType::POPUP | WindowSurfaceType::SUBSURFACE;
@@ -4917,7 +4925,13 @@ impl Niri {
                     // Background and bottom layers move together with the workspaces.
                     if matches!(layer, Layer::Background | Layer::Bottom) {
                         let mon = self.layout.monitor_for_output(output)?;
-                        let (_, geo) = mon.workspace_under(pos_within_output)?;
+                        let (workspace, geo) = mon.workspace_under(pos_within_output)?;
+                        if layer == Layer::Background
+                            && !WorkspaceBackground::from_namespace(layer_surface.namespace())
+                                .visible_on(Some(workspace.id().get()), false)
+                        {
+                            return None;
+                        }
                         layer_pos_within_output += geo.loc;
                         // Don't need to deal with zoom here because in the overview background and
                         // bottom layers don't receive input.
@@ -6298,11 +6312,33 @@ impl Niri {
                 let mon = self.layout.monitor_for_output(out).unwrap();
                 for (ws, geo) in mon.workspaces_with_render_geo() {
                     let bg_color = ws.render_background().color();
-                    state.xray.workspaces.push((geo, bg_color));
+                    state.xray.workspaces.push((ws.id().get(), geo, bg_color));
                 }
+                let layer_map = layer_map_for_output(out);
+                let scoped_workspaces =
+                    layer_map
+                        .layers_on(Layer::Background)
+                        .filter_map(|surface| {
+                            self.mapped_layer_surfaces.get(surface)?;
+                            layer_map.layer_geometry(surface)?;
+                            match WorkspaceBackground::from_namespace(surface.namespace()) {
+                                WorkspaceBackground::Workspace(id)
+                                    if state
+                                        .xray
+                                        .workspaces
+                                        .iter()
+                                        .any(|(workspace, _, _)| *workspace == id) =>
+                                {
+                                    Some(id)
+                                }
+                                _ => None,
+                            }
+                        });
+                let scoped_workspaces = scoped_workspaces.collect::<HashSet<_>>();
+                state.xray.sync_workspace_backgrounds(scoped_workspaces);
                 state.xray.backdrop_color = state.backdrop_buffer.color();
                 let blur_options = BlurOptions::from(self.config.borrow().blur);
-                for buf in &state.xray.background {
+                for buf in state.xray.background_buffers() {
                     let mut buffer = buf.borrow_mut();
                     buffer.update_size(size, scale);
                     buffer.update_blur_options(blur_options);
@@ -6313,7 +6349,6 @@ impl Niri {
                     buffer.update_blur_options(blur_options);
                 }
 
-                let layer_map = layer_map_for_output(out);
                 for surface in layer_map.layers_on(Layer::Background) {
                     let Some(mapped) = self.mapped_layer_surfaces.get_mut(surface) else {
                         continue;
@@ -6772,9 +6807,11 @@ impl Niri {
         // into different functions).
         macro_rules! push_popups_from_layer {
             ($layer:expr, $ns:expr, $xray_pos:expr, $backdrop:expr, $push:expr) => {{
+                let ns: Option<usize> = $ns;
                 self.render_layer_popups(
                     ctx.r(),
-                    $ns,
+                    ns,
+                    ns.map(|ns| ns as u64),
                     &layer_map,
                     $layer,
                     $xray_pos,
@@ -6798,9 +6835,11 @@ impl Niri {
         }
         macro_rules! push_normal_from_layer {
             ($layer:expr, $ns:expr, $xray_pos:expr, $backdrop:expr, $push:expr) => {{
+                let ns: Option<usize> = $ns;
                 self.render_layer_normal(
                     ctx.r(),
-                    $ns,
+                    ns,
+                    ns.map(|ns| ns as u64),
                     &layer_map,
                     $layer,
                     $xray_pos,
@@ -6837,11 +6876,32 @@ impl Niri {
 
             mon.render_workspaces(ctx.r(), focus_ring, &mut |elem| push(elem.into()));
 
-            // Draw only the background layer, matching fill_xray_elements(). The idea is that with
-            // transparent fullscreen backdrop, the fullscreen window having or not having xray
-            // shouldn't change the visuals. This seems to match the visual intent people have when
-            // using a transparent fullscreen backdrop.
-            push_normal_from_layer!(Layer::Background);
+            push_popups_from_layer!(Layer::Top);
+            push_normal_from_layer!(Layer::Top);
+
+            push_popups_from_layer!(Layer::Bottom);
+            let workspace = Some(mon.active_workspace_ref().id().get());
+            self.render_layer_popups(
+                ctx.r(),
+                None,
+                workspace,
+                &layer_map,
+                Layer::Background,
+                XrayPos::default(),
+                false,
+                &mut |elem| push(elem.into()),
+            );
+            push_normal_from_layer!(Layer::Bottom);
+            self.render_layer_normal(
+                ctx.r(),
+                None,
+                workspace,
+                &layer_map,
+                Layer::Background,
+                XrayPos::default(),
+                false,
+                &mut |elem| push(elem.into()),
+            );
 
             // We don't expect more than one workspace when render_above_top_layer().
             if let Some((ws, _geo)) = mon.workspaces_with_render_geo().next() {
@@ -6903,7 +6963,7 @@ impl Niri {
         push(backdrop);
     }
 
-    pub fn fill_xray_elements(&self, mut ctx: RenderCtx<GlesRenderer>, output: &Output) {
+    pub fn fill_xray_elements(&self, mut ctx: RenderCtx<GlesRenderer>, output: &Output) -> bool {
         let _span = tracy_client::span!("Niri::fill_xray_elements");
 
         // Make sure the xrayed elements themselves cannot use xray by mistake.
@@ -6912,6 +6972,15 @@ impl Niri {
         let state = self.output_state.get(output).unwrap();
         let xray = &state.xray;
         let layer_map = layer_map_for_output(output);
+        let has_blocked_out =
+            xray.update_capture_protection(layer_map.layers_on(Layer::Background).filter_map(
+                |surface| {
+                    let mapped = self.mapped_layer_surfaces.get(surface)?;
+                    layer_map.layer_geometry(surface)?;
+                    let rule = mapped.rules().block_out_from?;
+                    Some((surface.wl_surface().id(), rule))
+                },
+            ));
 
         // FIXME: it would be cool to call this code on-demand. It's even relatively simple to do:
         // move this function to after the render_inner() call, check if
@@ -6925,13 +6994,18 @@ impl Niri {
         // Perhaps in the future when offscreen rendering becomes on-demand, this optimization will
         // be possible.
 
-        let mut buffer = xray.background[ctx.target as usize].borrow_mut();
-        {
+        for (workspace, buffers) in std::iter::once((None, &xray.background)).chain(
+            xray.workspace_backgrounds
+                .iter()
+                .map(|(workspace, buffers)| (Some(*workspace), buffers)),
+        ) {
+            let mut buffer = buffers[ctx.target as usize].borrow_mut();
             let elements = buffer.elements();
             elements.clear();
             self.render_layer_normal(
                 ctx.r(),
-                None,
+                workspace.map(|workspace| workspace as usize),
+                workspace,
                 &layer_map,
                 Layer::Background,
                 XrayPos::default(),
@@ -6949,6 +7023,7 @@ impl Niri {
             self.render_layer_normal(
                 ctx.r(),
                 None,
+                None,
                 &layer_map,
                 Layer::Background,
                 XrayPos::default(),
@@ -6958,6 +7033,8 @@ impl Niri {
             // Avoid unused capacity remaining forever.
             elements.shrink_to_fit();
         }
+
+        has_blocked_out
     }
 
     pub fn clear_xray_elements(&self, output: &Output) {
@@ -6966,27 +7043,12 @@ impl Niri {
 
         // Clear the xray elements for all render targets after all rendering that could use them
         // did so.
-        for buf in &xray.background {
+        for buf in xray.background_buffers() {
             buf.borrow_mut().elements().clear();
         }
         for buf in &xray.backdrop {
             buf.borrow_mut().elements().clear();
         }
-    }
-
-    /// Checks if any background layer surface has `block_out_from` set.
-    pub fn has_blocked_out_background_layers(&self, output: &Output) -> bool {
-        let layer_map = layer_map_for_output(output);
-        for for_backdrop in [false, true] {
-            for (mapped, _geo) in
-                self.layers_in_render_order(&layer_map, Layer::Background, for_backdrop)
-            {
-                if mapped.rules().block_out_from.is_some() {
-                    return true;
-                }
-            }
-        }
-        false
     }
 
     fn layers_in_render_order<'a>(
@@ -6995,17 +7057,26 @@ impl Niri {
         layer: Layer,
         for_backdrop: bool,
     ) -> impl Iterator<Item = (&'a MappedLayer, Rectangle<i32, Logical>)> {
-        // LayerMap returns layers in reverse stacking order.
-        layer_map.layers_on(layer).rev().filter_map(move |surface| {
-            let mapped = self.mapped_layer_surfaces.get(surface)?;
-
-            if for_backdrop != mapped.place_within_backdrop() {
-                return None;
-            }
-
-            let geo = layer_map.layer_geometry(surface)?;
-            Some((mapped, geo))
-        })
+        // Background 的专属层始终在共享层之上；两组内部保留原始堆叠次序。
+        std::iter::once(true)
+            .filter(move |_| layer == Layer::Background)
+            .chain(std::iter::once(false))
+            .flat_map(move |scoped| {
+                layer_map.layers_on(layer).rev().filter_map(move |surface| {
+                    let is_scoped = layer == Layer::Background
+                        && WorkspaceBackground::from_namespace(surface.namespace())
+                            != WorkspaceBackground::Shared;
+                    if is_scoped != scoped {
+                        return None;
+                    }
+                    let mapped = self.mapped_layer_surfaces.get(surface)?;
+                    if for_backdrop != mapped.place_within_backdrop() {
+                        return None;
+                    }
+                    let geo = layer_map.layer_geometry(surface)?;
+                    Some((mapped, geo))
+                })
+            })
     }
 
     /// Layer surfaces to show when the session is locked.
@@ -7030,6 +7101,7 @@ impl Niri {
         &self,
         mut ctx: RenderCtx<R>,
         ns: Option<usize>,
+        workspace: Option<u64>,
         layer_map: &LayerMap,
         layer: Layer,
         xray_pos: XrayPos,
@@ -7037,6 +7109,12 @@ impl Niri {
         push: &mut dyn FnMut(LayerSurfaceRenderElement<R>),
     ) {
         for (mapped, geo) in self.layers_in_render_order(layer_map, layer, for_backdrop) {
+            if layer == Layer::Background
+                && !WorkspaceBackground::from_namespace(mapped.surface().namespace())
+                    .visible_on(workspace, for_backdrop)
+            {
+                continue;
+            }
             let loc = geo.loc.to_f64();
             let xray_pos = xray_pos.offset(loc);
             mapped.render_normal(ctx.r(), ns, loc, xray_pos, push);
@@ -7047,6 +7125,7 @@ impl Niri {
         &self,
         mut ctx: RenderCtx<R>,
         ns: Option<usize>,
+        workspace: Option<u64>,
         layer_map: &LayerMap,
         layer: Layer,
         xray_pos: XrayPos,
@@ -7054,6 +7133,12 @@ impl Niri {
         push: &mut dyn FnMut(LayerSurfaceRenderElement<R>),
     ) {
         for (mapped, geo) in self.layers_in_render_order(layer_map, layer, for_backdrop) {
+            if layer == Layer::Background
+                && !WorkspaceBackground::from_namespace(mapped.surface().namespace())
+                    .visible_on(workspace, for_backdrop)
+            {
+                continue;
+            }
             let loc = geo.loc.to_f64();
             let xray_pos = xray_pos.offset(loc);
             mapped.render_popups(ctx.r(), ns, loc, xray_pos, push);
@@ -7511,9 +7596,6 @@ impl Niri {
         }
 
         let xray = &self.output_state[output].xray;
-        let xray_bg = xray.background[RenderTarget::Output as usize].borrow();
-        let xray_bd = xray.backdrop[RenderTarget::Output as usize].borrow();
-
         for layer in layer_map_for_output(output).layers() {
             let surface = layer.wl_surface();
             let is_background = layer.layer() == Layer::Background;
@@ -7532,17 +7614,24 @@ impl Niri {
                 // an xray background during its opening animation). But hopefully with the
                 // refactor to draw background effects outside offscreens it won't be a problem.
                 if is_background && !render_element_states.element_was_presented(id.clone()) {
-                    // A layer may be present either in background or backdrop, never in both.
-                    if xray_bg
-                        .render_element_states()
-                        .is_some_and(|s| s.element_was_presented(id.clone()))
-                    {
-                        id = xray_bg.id().clone();
-                    } else if xray_bd
-                        .render_element_states()
-                        .is_some_and(|s| s.element_was_presented(id.clone()))
-                    {
-                        id = xray_bd.id().clone();
+                    let target = RenderTarget::Output as usize;
+                    let buffers = [&xray.background[target], &xray.backdrop[target]]
+                        .into_iter()
+                        .chain(
+                            xray.workspace_backgrounds
+                                .values()
+                                .map(|buffers| &buffers[target]),
+                        );
+                    for buffer in buffers {
+                        let buffer = buffer.borrow();
+                        if render_element_states.element_was_presented(buffer.id().clone())
+                            && buffer
+                                .render_element_states()
+                                .is_some_and(|states| states.element_was_presented(id.clone()))
+                        {
+                            id = buffer.id().clone();
+                            break;
+                        }
                     }
                 }
 

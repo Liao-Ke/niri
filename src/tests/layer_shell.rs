@@ -11,6 +11,494 @@ use crate::tests::client::{LayerConfigureProps, LayerMargin};
 use crate::tests::test_input_backend::{TestInputBackend, TestKeyboardKeyEvent};
 
 #[test]
+fn output_removal_releases_registered_layers() {
+    use smithay::desktop::layer_map_for_output;
+
+    let mut fixture = Fixture::new();
+    fixture.add_output(1, (128, 128));
+    fixture.add_output(2, (128, 128));
+    let remaining = fixture.niri_output(1);
+    let removed = fixture.niri_output(2);
+    let client = fixture.add_client();
+    fixture.double_roundtrip(client);
+
+    let surfaces = [
+        (&remaining, "dms-niri-parallax", true),
+        (&removed, "dms-niri-parallax-workspace-1", true),
+        (&removed, "dms-niri-parallax-workspace-2", false),
+    ]
+    .map(|(output, namespace, mapped)| {
+        let client_output = fixture.client(client).output(&output.name());
+        let layer =
+            fixture
+                .client(client)
+                .create_layer(Some(&client_output), Layer::Background, namespace);
+        let surface = layer.surface.clone();
+        layer.set_configure_props(LayerConfigureProps {
+            anchor: Some(Anchor::Left | Anchor::Right | Anchor::Top | Anchor::Bottom),
+            exclusive_zone: Some(-1),
+            size: Some((0, 0)),
+            ..Default::default()
+        });
+        layer.commit();
+        fixture.double_roundtrip(client);
+        if mapped {
+            let layer = fixture.client(client).layer(&surface);
+            layer.attach_new_buffer();
+            layer.set_size(128, 128);
+            layer.ack_last_and_commit();
+            fixture.double_roundtrip(client);
+        }
+        surface
+    });
+
+    let remaining_layer = layer_map_for_output(&remaining)
+        .layers()
+        .next()
+        .unwrap()
+        .clone();
+    let counts = |fixture: &mut Fixture| {
+        let niri = fixture.niri();
+        (
+            niri.mapped_layer_surfaces.len(),
+            niri.unmapped_layer_surfaces.len(),
+        )
+    };
+    assert_eq!(counts(&mut fixture), (2, 1));
+    fixture.niri().remove_output(&removed);
+    // 先验证移除输出时已清理，再验证迟到的销毁请求不会留下登记。
+    let after_removal = counts(&mut fixture);
+
+    fixture.double_roundtrip(client);
+    for surface in &surfaces[1..] {
+        let layer = fixture.client(client).layer(surface);
+        assert!(layer.close_requested);
+        layer.layer_surface.destroy();
+        layer.surface.destroy();
+    }
+    fixture.double_roundtrip(client);
+
+    assert_eq!(
+        (after_removal, counts(&mut fixture)),
+        ((1, 0), (1, 0)),
+        "输出移除及迟到的图层销毁后应只保留另一输出的登记"
+    );
+    assert!(fixture
+        .niri()
+        .mapped_layer_surfaces
+        .contains_key(&remaining_layer));
+    assert!(!fixture.client(client).layer(&surfaces[0]).close_requested);
+}
+
+#[test]
+fn unmap_snapshot_uses_current_wallpaper_protection_for_closing_frames() {
+    for protect_after_unmap in [false, true] {
+        check_unmap_snapshot_capture(protect_after_unmap);
+    }
+}
+
+fn check_unmap_snapshot_capture(protect_after_unmap: bool) {
+    use niri_config::appearance::BackgroundEffectRule;
+    use niri_config::layer_rule::Match;
+    use niri_config::window_rule::WindowRule;
+    use niri_config::{BlockOutFrom, BlockOutTarget, Config, LayerRule};
+    use smithay::backend::allocator::Fourcc;
+    use smithay::utils::Transform;
+
+    use crate::render_helpers::{render_to_vec, RenderCtx, RenderIntent, RenderTarget};
+
+    let mut config = Config::default();
+    config.hotkey_overlay.skip_at_startup = true;
+    config.debug.disable_transactions = true;
+    config.layout.focus_ring.off = true;
+    config.layout.border.off = true;
+    config.layout.background_color = niri_config::Color::from_array_unpremul([0., 0., 0., 1.]);
+    config.overview.backdrop_color = config.layout.background_color;
+    config.blur.noise = 0.;
+    config.window_rules.push(WindowRule {
+        background_effect: BackgroundEffectRule {
+            xray: Some(true),
+            blur: Some(true),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let mut fixture = Fixture::with_config(config);
+    fixture.add_output(1, (128, 128));
+    fixture
+        .niri_state()
+        .backend
+        .headless()
+        .add_renderer()
+        .unwrap();
+    let output = fixture.niri_output(1);
+    let workspace = fixture.niri().layout.active_workspace().unwrap().id().get();
+    let namespace = format!("dms-niri-parallax-workspace-{workspace}");
+    let client = fixture.add_client();
+
+    let wallpaper = fixture
+        .client(client)
+        .create_layer(None, Layer::Background, &namespace);
+    let wallpaper_surface = wallpaper.surface.clone();
+    wallpaper.set_configure_props(LayerConfigureProps {
+        anchor: Some(Anchor::Left | Anchor::Right | Anchor::Top | Anchor::Bottom),
+        exclusive_zone: Some(-1),
+        size: Some((0, 0)),
+        ..Default::default()
+    });
+    wallpaper.commit();
+    fixture.roundtrip(client);
+    let wallpaper = fixture.client(client).layer(&wallpaper_surface);
+    let buffer = wallpaper
+        .spbm
+        .create_u32_rgba_buffer(u32::MAX, 0, 0, u32::MAX, &wallpaper.qh, ());
+    wallpaper.surface.attach(Some(&buffer), 0, 0);
+    wallpaper.set_size(128, 128);
+    wallpaper.ack_last_and_commit();
+
+    let map_window = |fixture: &mut Fixture| {
+        let window = fixture.client(client).create_window();
+        let surface = window.surface.clone();
+        window.commit();
+        fixture.roundtrip(client);
+        let window = fixture.client(client).window(&surface);
+        let half = u32::MAX / 2;
+        let buffer = window
+            .spbm
+            .create_u32_rgba_buffer(0, half, 0, half, &window.qh, ());
+        window.surface.attach(Some(&buffer), 0, 0);
+        window.set_size(96, 96);
+        window.ack_last_and_commit();
+        fixture.double_roundtrip(client);
+        fixture.niri_complete_animations();
+        surface
+    };
+    let window_surface = map_window(&mut fixture);
+    fixture.niri().clock.set_rate(0.);
+
+    let pixel = |fixture: &mut Fixture, target| {
+        let state = fixture.niri_state();
+        state.niri.update_render_elements(Some(&output));
+        state
+            .backend
+            .with_primary_renderer(|renderer| {
+                let elements = state.niri.render_to_vec(
+                    RenderCtx {
+                        renderer,
+                        target,
+                        intent: RenderIntent::Normal,
+                        xray: None,
+                    },
+                    &output,
+                    false,
+                );
+                let pixels = render_to_vec(
+                    renderer,
+                    (128, 128).into(),
+                    1.0.into(),
+                    Transform::Normal,
+                    Fourcc::Abgr8888,
+                    elements.into_iter().rev(),
+                )
+                .unwrap();
+                let offset = (64 * 128 + 64) * 4;
+                <[u8; 4]>::try_from(&pixels[offset..offset + 4]).unwrap()
+            })
+            .unwrap()
+    };
+    let unprotected = [127, 128, 0, 255];
+    let without_window = [0, 0, 0, 255];
+    assert_eq!(pixel(&mut fixture, RenderTarget::Output), unprotected);
+    assert_eq!(pixel(&mut fixture, RenderTarget::Screencast), unprotected);
+
+    let window = fixture.niri().layout.focus().unwrap().window.clone();
+    fixture
+        .niri_state()
+        .store_unmap_snapshot(&window, Some(&output));
+    let protect_wallpaper = |fixture: &mut Fixture| {
+        fixture
+            .niri()
+            .config
+            .borrow_mut()
+            .layer_rules
+            .push(LayerRule {
+                matches: vec![Match {
+                    layer: Some(niri_ipc::Layer::Background),
+                    ..Default::default()
+                }],
+                block_out_from: Some(BlockOutFrom {
+                    target: BlockOutTarget::ScreenCapture,
+                    kind: Default::default(),
+                }),
+                ..Default::default()
+            });
+        fixture.niri().recompute_layer_rules();
+    };
+    if !protect_after_unmap {
+        protect_wallpaper(&mut fixture);
+        assert_eq!(
+            pixel(&mut fixture, RenderTarget::ScreenCapture),
+            [0, 128, 0, 255]
+        );
+    }
+
+    let unmap_window = |fixture: &mut Fixture, surface| {
+        let window = fixture.client(client).window(surface);
+        window.attach_null();
+        window.commit();
+        fixture.double_roundtrip(client);
+    };
+    unmap_window(&mut fixture, &window_surface);
+    if protect_after_unmap {
+        assert_eq!(
+            pixel(&mut fixture, RenderTarget::ScreenCapture),
+            unprotected
+        );
+        protect_wallpaper(&mut fixture);
+    }
+
+    assert_eq!(pixel(&mut fixture, RenderTarget::Output), unprotected);
+    assert_eq!(
+        pixel(&mut fixture, RenderTarget::Screencast),
+        without_window
+    );
+    assert_eq!(
+        pixel(&mut fixture, RenderTarget::ScreenCapture),
+        without_window
+    );
+
+    fixture.niri_complete_animations();
+    let next_surface = map_window(&mut fixture);
+    unmap_window(&mut fixture, &next_surface);
+    assert_eq!(pixel(&mut fixture, RenderTarget::Output), unprotected);
+    assert_eq!(
+        pixel(&mut fixture, RenderTarget::Screencast),
+        [0, 128, 0, 255]
+    );
+    assert_eq!(
+        pixel(&mut fixture, RenderTarget::ScreenCapture),
+        [0, 128, 0, 255]
+    );
+
+    if !protect_after_unmap {
+        fixture.niri_complete_animations();
+        let window_surface = map_window(&mut fixture);
+        let window = fixture.niri().layout.focus().unwrap().window.clone();
+        fixture
+            .niri_state()
+            .store_unmap_snapshot(&window, Some(&output));
+        fixture.niri().config.borrow_mut().window_rules[0].block_out_from = Some(BlockOutFrom {
+            target: BlockOutTarget::Screencast,
+            kind: Default::default(),
+        });
+        fixture.niri().recompute_window_rules();
+        assert_eq!(
+            pixel(&mut fixture, RenderTarget::Screencast),
+            without_window
+        );
+
+        unmap_window(&mut fixture, &window_surface);
+        assert_eq!(pixel(&mut fixture, RenderTarget::Output), unprotected);
+        assert_eq!(
+            pixel(&mut fixture, RenderTarget::Screencast),
+            without_window
+        );
+        assert_eq!(
+            pixel(&mut fixture, RenderTarget::ScreenCapture),
+            [0, 128, 0, 255]
+        );
+    }
+}
+
+#[test]
+fn workspace_background_rendering_and_cache_lifecycle() {
+    use std::rc::Rc;
+
+    use niri_config::workspace::WorkspaceName;
+    use niri_config::{Config, Workspace};
+    use smithay::backend::allocator::Fourcc;
+    use smithay::utils::{Rectangle, Transform};
+
+    use crate::render_helpers::{render_to_vec, RenderCtx, RenderIntent, RenderTarget};
+
+    let mut config = Config::default();
+    config.hotkey_overlay.skip_at_startup = true;
+    config.layout.fullscreen_backdrop_color = niri_config::Color::from_array_unpremul([0.; 4]);
+    config.workspaces = ["first", "second"]
+        .map(|name| Workspace {
+            name: WorkspaceName(name.into()),
+            open_on_output: vec![],
+            layout: None,
+        })
+        .to_vec();
+    let mut fixture = Fixture::with_config(config);
+    fixture.add_output(1, (128, 128));
+    fixture
+        .niri_state()
+        .backend
+        .headless()
+        .add_renderer()
+        .unwrap();
+    let output = fixture.niri_output(1);
+    let workspaces: Vec<_> = fixture
+        .niri()
+        .layout
+        .workspaces()
+        .map(|(_, _, workspace)| workspace.id().get())
+        .collect();
+    let client = fixture.add_client();
+    let namespaces = [
+        format!("dms-niri-parallax-workspace-{}", workspaces[0]),
+        format!("dms-niri-parallax-workspace-{}", workspaces[1]),
+        "dms-niri-parallax-workspace-invalid".into(),
+        "shared-wallpaper".into(),
+    ];
+    let mut surfaces = Vec::new();
+    for (namespace, color) in namespaces.iter().zip([
+        [u32::MAX, 0, 0, u32::MAX],
+        [0, u32::MAX, 0, u32::MAX],
+        [u32::MAX, u32::MAX, u32::MAX, u32::MAX],
+        [0, 0, u32::MAX, u32::MAX],
+    ]) {
+        let layer = fixture
+            .client(client)
+            .create_layer(None, Layer::Background, namespace);
+        let surface = layer.surface.clone();
+        layer.set_configure_props(LayerConfigureProps {
+            anchor: Some(Anchor::Left | Anchor::Right | Anchor::Top | Anchor::Bottom),
+            exclusive_zone: Some(-1),
+            size: Some((0, 0)),
+            ..Default::default()
+        });
+        layer.commit();
+        fixture.roundtrip(client);
+        let layer = fixture.client(client).layer(&surface);
+        let buffer = layer.spbm.create_u32_rgba_buffer(
+            color[0],
+            color[1],
+            color[2],
+            color[3],
+            &layer.qh,
+            (),
+        );
+        layer.surface.attach(Some(&buffer), 0, 0);
+        layer.set_size(128, 128);
+        layer.ack_last_and_commit();
+        fixture.double_roundtrip(client);
+        surfaces.push(surface);
+    }
+
+    let render = |fixture: &mut Fixture| {
+        fixture.niri_complete_animations();
+        let state = fixture.niri_state();
+        state.niri.update_render_elements(Some(&output));
+        state
+            .backend
+            .with_primary_renderer(|renderer| {
+                let elements = state.niri.render_to_vec(
+                    RenderCtx {
+                        renderer,
+                        target: RenderTarget::Output,
+                        intent: RenderIntent::Normal,
+                        xray: None,
+                    },
+                    &output,
+                    false,
+                );
+                render_to_vec(
+                    renderer,
+                    (128, 128).into(),
+                    1.0.into(),
+                    Transform::Normal,
+                    Fourcc::Abgr8888,
+                    elements.into_iter().rev(),
+                )
+                .unwrap()
+            })
+            .unwrap()
+    };
+    let pixel = |pixels: &[u8], column: usize, row: usize| {
+        let offset = (row * 128 + column) * 4;
+        <[u8; 4]>::try_from(&pixels[offset..offset + 4]).unwrap()
+    };
+    assert_eq!(pixel(&render(&mut fixture), 64, 64), [255, 0, 0, 255]);
+    assert_eq!(
+        fixture.niri().output_state[&output]
+            .xray
+            .workspace_backgrounds
+            .len(),
+        1
+    );
+
+    fixture.niri().layout.switch_workspace(1, false);
+    assert_eq!(pixel(&render(&mut fixture), 64, 64), [0, 255, 0, 255]);
+    assert!(!fixture.niri().output_state[&output]
+        .xray
+        .workspace_backgrounds
+        .contains_key(&workspaces[0]));
+
+    fixture.niri().layout.toggle_overview();
+    let pixels = render(&mut fixture);
+    let monitor = fixture.niri().layout.monitor_for_output(&output).unwrap();
+    for (workspace, geometry) in monitor.workspaces_with_render_geo() {
+        let crop = geometry
+            .intersection(Rectangle::from_size((128., 128.).into()))
+            .unwrap();
+        let column = (crop.loc.x + crop.size.w / 2.) as usize;
+        let row = (crop.loc.y + crop.size.h / 2.) as usize;
+        if workspace.id().get() == workspaces[0] {
+            assert_eq!(pixel(&pixels, column, row), [255, 0, 0, 255]);
+        } else if workspace.id().get() == workspaces[1] {
+            assert_eq!(pixel(&pixels, column, row), [0, 255, 0, 255]);
+        }
+    }
+    fixture.niri().layout.toggle_overview();
+    fixture.niri_complete_animations();
+
+    let window = fixture.client(client).create_window();
+    let window_surface = window.surface.clone();
+    window.set_fullscreen(None);
+    window.commit();
+    fixture.roundtrip(client);
+    let window = fixture.client(client).window(&window_surface);
+    window.attach_new_buffer();
+    window.set_size(128, 128);
+    window.ack_last_and_commit();
+    fixture.double_roundtrip(client);
+    fixture.niri_complete_animations();
+    assert!(fixture
+        .niri()
+        .layout
+        .monitor_for_output(&output)
+        .unwrap()
+        .render_above_top_layer());
+    assert_eq!(pixel(&render(&mut fixture), 64, 64), [0, 255, 0, 255]);
+
+    let buffers: Vec<_> = fixture.niri().output_state[&output]
+        .xray
+        .workspace_backgrounds
+        .values()
+        .flatten()
+        .map(Rc::downgrade)
+        .collect();
+    for surface in &surfaces[..3] {
+        let layer = fixture.client(client).layer(surface);
+        layer.attach_null();
+        layer.commit();
+    }
+    fixture.double_roundtrip(client);
+    assert_eq!(pixel(&render(&mut fixture), 64, 64), [0, 0, 255, 255]);
+    assert!(buffers.iter().all(|buffer| buffer.upgrade().is_none()));
+    assert_eq!(
+        fixture.niri().output_state[&output]
+            .xray
+            .workspace_backgrounds
+            .capacity(),
+        0
+    );
+}
+
+#[test]
 fn simple_top_anchor() {
     let mut f = Fixture::new();
     f.add_output(1, (1920, 1080));

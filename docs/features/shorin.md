@@ -7,3 +7,9 @@
 通过 WindowLayout.scrolling_view 提供滚动序号和目标列，供视差插件判断实际横移。
 
 来自 dms-niri-parallax，可运行 `cargo test --locked -p niri --lib layout::tests::scrolling_view` 验证。
+
+## workspace-background
+
+为工作区提供 background_namespace，按命名空间筛选背景层，隔离模糊及截图缓存。
+
+来自 dms-niri-parallax，可运行 `cargo test --locked -p niri --lib workspace_background_rendering_and_cache_lifecycle` 验证。

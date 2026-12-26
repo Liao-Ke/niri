@@ -1,8 +1,8 @@
 use core::f64;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use niri_config::utils::MergeWith as _;
-use niri_config::{Color, CornerRadius, GradientInterpolation};
+use niri_config::{BlockOutFrom, BlockOutTarget, Color, CornerRadius, GradientInterpolation};
 use niri_ipc::WindowLayout;
 use smithay::backend::renderer::element::{Element, Kind};
 use smithay::backend::renderer::gles::GlesRenderer;
@@ -169,8 +169,13 @@ niri_render_elements! {
     }
 }
 
-pub type TileRenderSnapshot =
-    RenderSnapshot<TileRenderElement<GlesRenderer>, TileRenderElement<GlesRenderer>>;
+#[derive(Debug)]
+pub struct TileRenderSnapshot {
+    pub(super) render:
+        RenderSnapshot<TileRenderElement<GlesRenderer>, TileRenderElement<GlesRenderer>>,
+    pub(super) capture_protection: Option<Weak<()>>,
+    pub(super) skip_capture_from: Option<BlockOutFrom>,
+}
 
 #[derive(Debug)]
 struct ResizeAnimation {
@@ -1608,131 +1613,87 @@ impl<W: LayoutElement> Tile<W> {
             return;
         }
 
-        self.unmap_snapshot =
-            Some(self.render_snapshot(renderer, xray, xray_has_blocked_out_layers, xray_pos));
+        self.unmap_snapshot = Some(self.render_snapshot(
+            renderer,
+            xray.as_deref(),
+            xray_has_blocked_out_layers,
+            xray_pos,
+        ));
     }
 
     fn render_snapshot(
         &self,
         renderer: &mut GlesRenderer,
-        mut xray: Option<&mut Xray>,
+        xray: Option<&Xray>,
         xray_has_blocked_out_layers: bool,
         xray_pos: XrayPos,
     ) -> TileRenderSnapshot {
         let _span = tracy_client::span!("Tile::render_snapshot");
 
-        let mut contents = Vec::new();
-        self.render(
-            RenderCtx {
-                target: RenderTarget::Output,
-                renderer,
-                intent: RenderIntent::Normal,
-                xray: xray.as_deref(),
-            },
-            Point::from((0., 0.)),
-            xray_pos,
-            false,
-            &mut |elem| contents.push(elem),
-        );
+        let mut render = |target, intent| {
+            let mut elements = Vec::new();
+            self.render(
+                RenderCtx {
+                    renderer,
+                    target,
+                    intent,
+                    xray,
+                },
+                Point::from((0., 0.)),
+                xray_pos,
+                false,
+                &mut |element| elements.push(element),
+            );
+            elements
+        };
 
-        let mut contents_with_blocked_out_bg = None;
-
-        // Do a bit of pointer surgery on Xray.
-        //
-        // The idea is to avoid the combinatorial combination of rendering snapshots for target
-        // (Output, Screencast) × Xray target (Output, Screencast, ScreenCapture).
-        //
-        // Our main goals:
-        // - Everything must look unblocked for RenderTarget::Output.
-        // - If anything is potentially blocked-out, it must not show up on any screen capture.
-        //
-        // Right above we rendered a fully-unblocked snapshot for the Output, so that's covered.
-        //
-        // Next, *only if Xray has any blocked-out surfaces* (which is a rare case), we will render
-        // a snapshot where the window itself is unblocked, but the Xray background is blocked. To
-        // do this, we swap the Output target buffers in Xray with the Screencast target buffers
-        // (which were prepared for us higher up the stack).
-        //
-        // Finally, we render a fully blocked-out snapshot. If Xray has blocked-out surfaces, then
-        // Xray's Screencast buffers are already filled-in, but if not, then we swap in the Output
-        // buffers, to avoid an extra render. This is safe since we know there are no blocked
-        // surfaces there.
-        let output_idx = RenderTarget::Output as usize;
-        let screencast_idx = RenderTarget::Screencast as usize;
-        let mut screencast_background = None;
-        let mut screencast_backdrop = None;
-        let mut output_background = None;
-        let mut output_backdrop = None;
-        if let Some(xray) = &mut xray {
-            screencast_background = Some(Rc::clone(&xray.background[screencast_idx]));
-            screencast_backdrop = Some(Rc::clone(&xray.backdrop[screencast_idx]));
-            output_background = Some(Rc::clone(&xray.background[output_idx]));
-            output_backdrop = Some(Rc::clone(&xray.backdrop[output_idx]));
-
-            if xray_has_blocked_out_layers {
-                xray.background[output_idx] = screencast_background.clone().unwrap();
-                xray.backdrop[output_idx] = screencast_backdrop.clone().unwrap();
-
-                let mut contents = Vec::new();
-                self.render(
-                    RenderCtx {
-                        target: RenderTarget::Output,
-                        renderer,
-                        intent: RenderIntent::Normal,
-                        xray: Some(xray),
-                    },
-                    Point::from((0., 0.)),
-                    xray_pos,
-                    false,
-                    &mut |elem| contents.push(elem),
-                );
-                contents_with_blocked_out_bg = Some(contents);
+        let output = RenderIntent::UnmapSnapshot {
+            background_target: RenderTarget::Output,
+        };
+        let contents = render(RenderTarget::Output, output);
+        // 捕获可保留窗口本身，同时从已遮挡的共享背景、工作区背景和背板取样。
+        let intent = RenderIntent::UnmapSnapshot {
+            background_target: if xray_has_blocked_out_layers {
+                RenderTarget::Screencast
             } else {
-                xray.background[screencast_idx] = output_background.clone().unwrap();
-                xray.backdrop[screencast_idx] = output_backdrop.clone().unwrap();
-            }
-        }
-
-        // A bit of a hack to render blocked out as for screencast, but I think it's fine here.
-        let mut blocked_out_contents = Vec::new();
-        self.render(
-            RenderCtx {
-                target: RenderTarget::Screencast,
-                renderer,
-                intent: RenderIntent::Normal,
-                xray: xray.as_deref(),
+                RenderTarget::Output
             },
-            Point::from((0., 0.)),
-            xray_pos,
-            false,
-            &mut |elem| blocked_out_contents.push(elem),
-        );
+        };
+        let contents_with_blocked_out_bg = (xray.is_some() && xray_has_blocked_out_layers)
+            .then(|| render(RenderTarget::Output, intent));
+        let blocked_out_contents = render(RenderTarget::Screencast, intent);
 
-        // Put everything back to normal.
-        if let Some(xray) = &mut xray {
-            if xray_has_blocked_out_layers {
-                xray.background[output_idx] = output_background.take().unwrap();
-                xray.backdrop[output_idx] = output_backdrop.take().unwrap();
-            } else {
-                xray.background[screencast_idx] = screencast_background.take().unwrap();
-                xray.backdrop[screencast_idx] = screencast_backdrop.take().unwrap();
-            }
-        }
-
-        RenderSnapshot {
-            contents,
-            contents_with_blocked_out_bg,
-            blocked_out_contents,
-            block_out_from: self.window.rules().block_out_from,
-            size: self.animated_tile_size(),
-            texture: Default::default(),
-            texture_with_blocked_out_bg: Default::default(),
-            blocked_out_texture: Default::default(),
+        TileRenderSnapshot {
+            render: RenderSnapshot {
+                contents,
+                contents_with_blocked_out_bg,
+                blocked_out_contents,
+                block_out_from: self.window.rules().block_out_from,
+                size: self.animated_tile_size(),
+                texture: Default::default(),
+                texture_with_blocked_out_bg: Default::default(),
+                blocked_out_texture: Default::default(),
+            },
+            capture_protection: xray.map(Xray::capture_protection_token),
+            skip_capture_from: None,
         }
     }
 
     pub fn take_unmap_snapshot(&mut self) -> Option<TileRenderSnapshot> {
-        self.unmap_snapshot.take()
+        let mut snapshot = self.unmap_snapshot.take()?;
+        let current_rule = self.window.rules().block_out_from;
+        // 预存时未遮挡的窗口没有可用的遮挡快照，须跳过新增限制所覆盖的捕获。
+        if snapshot.render.block_out_from.is_none() {
+            snapshot.skip_capture_from = current_rule;
+        } else if current_rule
+            == Some(BlockOutFrom {
+                target: BlockOutTarget::ScreenCapture,
+                kind: Default::default(),
+            })
+        {
+            snapshot.render.block_out_from = current_rule;
+        }
+        Some(snapshot)
     }
 
     pub fn border(&self) -> &FocusRing {
