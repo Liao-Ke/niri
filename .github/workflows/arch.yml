@@ -70,6 +70,7 @@ jobs:
               useradd --uid "$build_uid" --gid "$build_gid" --create-home builder
               install -d -o "$build_uid" -g "$build_gid" /tmp/package /workspace/dist
               cp /workspace/packaging/arch/PKGBUILD /tmp/package/PKGBUILD
+              chown "$build_uid:$build_gid" /tmp/package/PKGBUILD
               cd /tmp/package
               runuser -u builder -- env \
                 HOME=/home/builder \

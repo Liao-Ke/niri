@@ -26,7 +26,7 @@ build() {
   cd "${srcdir}/niri"
   export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${srcdir}/target}"
   export NIRI_BUILD_VERSION_STRING="26.04-lsk ($(git rev-parse HEAD))"
-  cargo build --frozen --release --bin niri
+  cargo build --locked --release --bin niri
 }
 
 check() {
