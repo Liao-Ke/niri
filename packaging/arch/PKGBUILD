@@ -1,5 +1,4 @@
 pkgname=niri-lsk-git
-_pkgname=niri
 pkgver=26.04.r3474.gc8e02ad
 pkgrel=1
 pkgdesc="SHORiN niri with scrolling view, workspace backgrounds, and always-on-top"
@@ -12,27 +11,40 @@ provides=("niri=${pkgver}" "niri-git=${pkgver}")
 conflicts=(niri niri-git niri-bin niri-shorin-fork-git)
 options=(!debug !lto !strip !buildflags)
 
-_commit=${NIRI_COMMIT:-HEAD}
+_ref=branch=main
+if [[ -n ${NIRI_COMMIT:-} ]]; then
+  _ref="commit=$NIRI_COMMIT"
+fi
 _source=${NIRI_SOURCE:-https://github.com/Liao-Ke/niri.git}
-source=("niri::git+${_source}#commit=${_commit}")
+source=("niri::git+${_source}#${_ref}")
 sha256sums=(SKIP)
 
 pkgver() {
   cd "${srcdir}/niri"
-  printf '26.04.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+  local id major minor patch
+  id=$(cargo pkgid --offline --locked -p niri) || return
+  # 源目录名为 niri 时 Cargo 会把 #niri@版本 简写为 #版本。
+  IFS=. read -r major minor patch <<< "${id##*[@#]}"
+  printf '%s.%02d' "$major" "$minor"
+  if [[ $patch != 0 ]]; then
+    printf '.%s' "$patch"
+  fi
+  printf '.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+_build_env() {
+  cd "${srcdir}/niri"
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${srcdir}/target}"
+  export NIRI_BUILD_VERSION_STRING="${pkgver%.r*}-lsk ($(git rev-parse HEAD))"
 }
 
 build() {
-  cd "${srcdir}/niri"
-  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${srcdir}/target}"
-  export NIRI_BUILD_VERSION_STRING="26.04-lsk ($(git rev-parse HEAD))"
+  _build_env
   cargo build --locked --release --bin niri
 }
 
 check() {
-  cd "${srcdir}/niri"
-  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${srcdir}/target}"
-  export NIRI_BUILD_VERSION_STRING="26.04-lsk ($(git rev-parse HEAD))"
+  _build_env
   LIBGL_ALWAYS_SOFTWARE=1 cargo test --locked --release -p niri --lib -- --test-threads=2
   cargo test --locked --release -p niri-config -p niri-ipc --features niri-ipc/clap
   local binary="${CARGO_TARGET_DIR}/release/niri"
@@ -45,7 +57,8 @@ check() {
 
 package() {
   cd "${srcdir}/niri"
-  install -Dm755 "${srcdir}/target/release/niri" -t "${pkgdir}/usr/bin/"
+  local target="${CARGO_TARGET_DIR:-${srcdir}/target}"
+  install -Dm755 "${target}/release/niri" -t "${pkgdir}/usr/bin/"
   install -Dm755 resources/niri-session -t "${pkgdir}/usr/bin/"
   install -Dm644 resources/default-config.kdl -t "${pkgdir}/usr/share/doc/niri/"
   install -Dm644 resources/niri.desktop -t "${pkgdir}/usr/share/wayland-sessions/"
