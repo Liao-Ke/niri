@@ -1,0 +1,94 @@
+name: Arch Linux package
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      sync:
+        description: Merge the latest SHORiN niri main before building
+        type: boolean
+        default: false
+  schedule:
+    - cron: "17 20 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: niri-lsk-main
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out full history
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Merge upstream when requested
+        id: sync
+        env:
+          SHOULD_SYNC: ${{ github.event_name == 'schedule' || inputs.sync }}
+        run: |
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          if [[ "$SHOULD_SYNC" != "true" ]]; then
+            exit 0
+          fi
+          git remote add upstream https://github.com/SHORiN-KiWATA/niri.git
+          git fetch upstream main
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Fork is already up to date."
+            exit 0
+          fi
+          git merge --no-edit --no-ff upstream/main
+          git restore --source=ORIG_HEAD -- .github/workflows/arch.yml
+          git diff --check
+          echo "Merged upstream commit $(git rev-parse upstream/main)."
+
+      - name: Build and test Arch package
+        if: steps.sync.outputs.changed != 'false'
+        env:
+          NIRI_COMMIT: ${{ github.sha }}
+        run: |
+          NIRI_COMMIT="$(git rev-parse HEAD)"
+          mkdir -p dist
+          docker run --rm \
+            --user 0:0 \
+            --volume "$GITHUB_WORKSPACE:/workspace" \
+            --env NIRI_COMMIT="$NIRI_COMMIT" \
+            archlinux:base-devel \
+            bash -euc '
+              pacman -Syu --noconfirm --needed git rust clang cairo glib2 libdisplay-info libinput libpipewire libxkbcommon mesa pango pixman seatd xdg-desktop-portal
+              build_uid=$(stat -c %u /workspace)
+              build_gid=$(stat -c %g /workspace)
+              getent group "$build_gid" >/dev/null || groupadd --gid "$build_gid" builder
+              useradd --uid "$build_uid" --gid "$build_gid" --create-home builder
+              install -d -o "$build_uid" -g "$build_gid" /tmp/package /workspace/dist
+              cp /workspace/packaging/arch/PKGBUILD /tmp/package/PKGBUILD
+              cd /tmp/package
+              runuser -u builder -- env \
+                HOME=/home/builder \
+                CARGO_HOME=/home/builder/.cargo \
+                NIRI_SOURCE=file:///workspace \
+                NIRI_COMMIT="$NIRI_COMMIT" \
+                PKGDEST=/workspace/dist \
+                makepkg --syncdeps --cleanbuild --check --noconfirm
+            '
+
+      - name: Upload Arch package
+        if: steps.sync.outputs.changed != 'false'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: niri-lsk-git-${{ github.run_number }}-${{ github.sha }}
+          path: dist/*.pkg.tar.zst
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Push tested upstream merge
+        if: steps.sync.outputs.changed == 'true' && (github.event_name == 'schedule' || inputs.sync)
+        run: git push origin HEAD:main

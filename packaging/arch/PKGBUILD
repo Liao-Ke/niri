@@ -1,0 +1,55 @@
+pkgname=niri-lsk-git
+_pkgname=niri
+pkgver=26.04.r3474.gc8e02ad
+pkgrel=1
+pkgdesc="SHORiN niri with scrolling view, workspace backgrounds, and always-on-top"
+arch=(x86_64)
+url="https://github.com/Liao-Ke/niri"
+license=(GPL-3.0-or-later)
+depends=(cairo glib2 libdisplay-info libinput libpipewire libxkbcommon mesa pango pixman seatd xdg-desktop-portal)
+makedepends=(clang rust git)
+provides=("niri=${pkgver}" "niri-git=${pkgver}")
+conflicts=(niri niri-git niri-bin niri-shorin-fork-git)
+options=(!debug !lto !strip !buildflags)
+
+_commit=${NIRI_COMMIT:-HEAD}
+_source=${NIRI_SOURCE:-https://github.com/Liao-Ke/niri.git}
+source=("niri::git+${_source}#commit=${_commit}")
+sha256sums=(SKIP)
+
+pkgver() {
+  cd "${srcdir}/niri"
+  printf '26.04.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+build() {
+  cd "${srcdir}/niri"
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${srcdir}/target}"
+  export NIRI_BUILD_VERSION_STRING="26.04-lsk ($(git rev-parse HEAD))"
+  cargo build --frozen --release --bin niri
+}
+
+check() {
+  cd "${srcdir}/niri"
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${srcdir}/target}"
+  export NIRI_BUILD_VERSION_STRING="26.04-lsk ($(git rev-parse HEAD))"
+  LIBGL_ALWAYS_SOFTWARE=1 cargo test --locked --release -p niri --lib -- --test-threads=2
+  cargo test --locked --release -p niri-config -p niri-ipc --features niri-ipc/clap
+  local binary="${CARGO_TARGET_DIR}/release/niri"
+  local version
+  version=$(env -u WAYLAND_DISPLAY -u DISPLAY -u NIRI_SOCKET -u DBUS_SESSION_BUS_ADDRESS "${binary}" --version)
+  [[ "${version}" == "niri ${NIRI_BUILD_VERSION_STRING}" ]]
+  env -u WAYLAND_DISPLAY -u DISPLAY -u NIRI_SOCKET -u DBUS_SESSION_BUS_ADDRESS "${binary}" validate --config resources/default-config.kdl
+  env -u WAYLAND_DISPLAY -u DISPLAY -u NIRI_SOCKET -u DBUS_SESSION_BUS_ADDRESS "${binary}" msg agent --help
+}
+
+package() {
+  cd "${srcdir}/niri"
+  install -Dm755 "${srcdir}/target/release/niri" -t "${pkgdir}/usr/bin/"
+  install -Dm755 resources/niri-session -t "${pkgdir}/usr/bin/"
+  install -Dm644 resources/default-config.kdl -t "${pkgdir}/usr/share/doc/niri/"
+  install -Dm644 resources/niri.desktop -t "${pkgdir}/usr/share/wayland-sessions/"
+  install -Dm644 resources/niri-portals.conf -t "${pkgdir}/usr/share/xdg-desktop-portal/"
+  install -Dm644 resources/niri.portal -t "${pkgdir}/usr/share/xdg-desktop-portal/portals/"
+  install -Dm644 resources/niri{.service,-shutdown.target} -t "${pkgdir}/usr/lib/systemd/user/"
+}
