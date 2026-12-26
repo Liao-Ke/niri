@@ -1170,6 +1170,14 @@ pub enum Action {
         #[cfg_attr(feature = "clap", arg(long))]
         id: Option<u64>,
     },
+    /// Toggle whether a window stays above other windows, moving tiled windows to floating.
+    ToggleWindowAlwaysOnTop {
+        /// Id of the window to toggle.
+        ///
+        /// If `None`, uses the focused window.
+        #[cfg_attr(feature = "clap", arg(long))]
+        id: Option<u64>,
+    },
     /// Move the focused window to the floating layout.
     MoveWindowToFloating {
         /// Id of the window to move.
@@ -2768,6 +2776,81 @@ mod tests {
         );
         assert!("-".parse::<PositionChange>().is_err());
         assert!("10% ".parse::<PositionChange>().is_err());
+    }
+
+    #[test]
+    fn always_on_top_action_parses_json() {
+        let request: Request =
+            serde_json::from_str(r#"{"Action":{"ToggleWindowAlwaysOnTop":{}}}"#).unwrap();
+        assert!(matches!(
+            request,
+            Request::Action(Action::ToggleWindowAlwaysOnTop { id: None })
+        ));
+
+        for id in [None, Some(0), Some(42), Some(u64::MAX)] {
+            let json = serde_json::json!({
+                "Action": { "ToggleWindowAlwaysOnTop": { "id": id } }
+            });
+            let request: Request = serde_json::from_value(json.clone()).unwrap();
+            assert!(matches!(
+                &request,
+                Request::Action(Action::ToggleWindowAlwaysOnTop { id: parsed_id })
+                    if *parsed_id == id
+            ));
+            assert_eq!(serde_json::to_value(&request).unwrap(), json);
+        }
+    }
+
+    #[test]
+    fn always_on_top_action_rejects_invalid_json_id() {
+        for id in [
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!("42"),
+            serde_json::json!(true),
+        ] {
+            let json = serde_json::json!({
+                "Action": { "ToggleWindowAlwaysOnTop": { "id": id } }
+            });
+            assert!(serde_json::from_value::<Request>(json).is_err());
+        }
+    }
+
+    #[cfg(feature = "clap")]
+    #[test]
+    fn always_on_top_action_parses_cli_id() {
+        use clap::Parser as _;
+
+        let action = Action::try_parse_from(["niri", "toggle-window-always-on-top"]).unwrap();
+        assert!(matches!(
+            action,
+            Action::ToggleWindowAlwaysOnTop { id: None }
+        ));
+
+        for id in [0, 42, u64::MAX] {
+            let id_arg = id.to_string();
+            let action =
+                Action::try_parse_from(["niri", "toggle-window-always-on-top", "--id", &id_arg])
+                    .unwrap();
+            assert!(matches!(
+                action,
+                Action::ToggleWindowAlwaysOnTop { id: Some(parsed_id) } if parsed_id == id
+            ));
+        }
+    }
+
+    #[cfg(feature = "clap")]
+    #[test]
+    fn always_on_top_action_rejects_invalid_cli_id() {
+        use clap::Parser as _;
+
+        for id in ["-1", "1.5", "invalid", "18446744073709551616"] {
+            assert!(
+                Action::try_parse_from(["niri", "toggle-window-always-on-top", "--id", id])
+                    .is_err()
+            );
+        }
+        assert!(Action::try_parse_from(["niri", "toggle-window-always-on-top", "--id"]).is_err());
     }
 
     #[test]

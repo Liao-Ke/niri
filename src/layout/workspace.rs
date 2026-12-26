@@ -19,7 +19,7 @@ use smithay::wayland::compositor::with_states;
 use smithay::wayland::shell::xdg::SurfaceCachedState;
 use tracing::debug;
 
-use super::floating::{FloatingSpace, FloatingSpaceRenderElement};
+use super::floating::{FloatingPart, FloatingSpace, FloatingSpaceRenderElement};
 use super::focus_ring::FocusRingRenderElement;
 use super::grid_overview::{
     GridDirection, GridEntryInfo, GridItem, GridLayout, GridOverview, GridRingTarget, GridSource,
@@ -3102,6 +3102,28 @@ impl<W: LayoutElement> Workspace<W> {
         self.set_maximized(window, !current);
     }
 
+    /// 切换窗口的手动置顶覆盖值，保留已有浮窗的尺寸和位置。
+    pub(super) fn toggle_window_always_on_top(&mut self, id: Option<&W::Id>) {
+        let Some(id) = id
+            .cloned()
+            .or_else(|| self.active_window().map(|win| win.id().clone()))
+        else {
+            return;
+        };
+        let is_floating = self.floating.has_window(&id);
+        let Some(window) = self
+            .windows_mut()
+            .find(|win| win.id() == &id && !win.is_minimized())
+        else {
+            return;
+        };
+
+        window.set_always_on_top(!is_floating || !window.is_always_on_top());
+        if !is_floating {
+            self.toggle_window_floating(Some(&id));
+        }
+    }
+
     pub fn toggle_window_floating(&mut self, id: Option<&W::Id>) {
         let active_id = self.active_window().map(|win| win.id().clone());
         let target_is_active = id.is_none_or(|id| Some(id) == active_id.as_ref());
@@ -3317,11 +3339,20 @@ impl<W: LayoutElement> Workspace<W> {
             }
         }
 
-        let floating = self.floating.tiles_with_render_positions();
-        let visible = self.is_floating_visible();
-        let floating = floating.map(move |(tile, pos)| (tile, pos, visible));
+        self.floating_tiles_with_render_positions(FloatingPart::AlwaysOnTop)
+            .chain(above)
+            .chain(self.floating_tiles_with_render_positions(FloatingPart::Normal))
+            .chain(below)
+    }
 
-        above.into_iter().chain(floating).chain(below)
+    fn floating_tiles_with_render_positions(
+        &self,
+        part: FloatingPart,
+    ) -> impl Iterator<Item = (&Tile<W>, Point<f64, Logical>, bool)> {
+        let visible = self.is_floating_part_visible(part);
+        self.floating
+            .tiles_in_part(part)
+            .map(move |(tile, pos)| (tile, pos, visible && !tile.window().is_minimized()))
     }
 
     pub fn tiles_with_render_positions_mut(
@@ -3406,8 +3437,12 @@ impl<W: LayoutElement> Workspace<W> {
 
         if self.is_floating_visible() {
             let view_rect = Rectangle::from_size(self.view_size);
-            self.floating
-                .render_closing_windows(ctx.r(), view_rect, &mut |elem| push(elem.into()));
+            self.floating.render_closing_windows(
+                ctx.r(),
+                view_rect,
+                FloatingPart::Normal,
+                &mut |elem| push(elem.into()),
+            );
         }
 
         self.scrolling.render(
@@ -3420,28 +3455,30 @@ impl<W: LayoutElement> Workspace<W> {
         );
     }
 
-    pub fn render_floating<R: NiriRenderer>(
+    /// 绘制指定浮窗组，置顶组在同一工作区的全屏应用上方仍可见。
+    pub(super) fn render_floating<R: NiriRenderer>(
         &self,
         mut ctx: RenderCtx<R>,
         xray_pos: XrayPos,
         focus_ring: bool,
         layer: RenderLayer,
+        part: FloatingPart,
         push: &mut dyn FnMut(WorkspaceRenderElement<R>),
     ) {
-        if !self.is_floating_visible() && layer.is_normal() {
+        if layer.is_normal() && !self.is_floating_part_visible(part) {
             return;
         }
 
-        let view_rect = Rectangle::from_size(self.view_size);
-
-        // The closing windows may have rendered above the scrolling tiles already.
-        if layer.is_normal() && !self.tiles_above_floating() {
+        // 普通浮窗的关闭动画可能已随抬升的平铺层绘制，置顶动画则由置顶组绘制。
+        if layer.is_normal() && (part == FloatingPart::AlwaysOnTop || !self.tiles_above_floating())
+        {
+            let view_rect = Rectangle::from_size(self.view_size);
             self.floating
-                .render_closing_windows(ctx.r(), view_rect, &mut |elem| push(elem.into()));
+                .render_closing_windows(ctx.r(), view_rect, part, &mut |elem| push(elem.into()));
         }
 
         self.floating
-            .render(ctx, xray_pos, focus_ring, layer, &mut |elem| {
+            .render(ctx, xray_pos, focus_ring, layer, part, &mut |elem| {
                 push(elem.into())
             });
     }
@@ -3490,18 +3527,12 @@ impl<W: LayoutElement> Workspace<W> {
         let should_render_grid_item =
             |item: &GridItem<W>| !is_closing || self.grid_item_visible_when_closing(item);
 
-        if matches!(render_pass, GridRenderPass::All | GridRenderPass::Focused)
-            && self.is_floating_visible()
-        {
+        if matches!(render_pass, GridRenderPass::All | GridRenderPass::Focused) {
             let active_floating_id = (focus_ring && self.floating_is_active())
                 .then(|| self.floating.active_window())
                 .flatten()
                 .map(|win| win.id());
-            for (tile, tile_pos) in self
-                .floating
-                .tiles_with_render_positions()
-                .filter(|(tile, _)| self.tile_ignores_grid_overview(tile))
-            {
+            for (tile, tile_pos) in self.ignored_floating_tiles_in_grid() {
                 let xray_pos = base_xray_pos.offset(tile_pos);
                 let render_focus_ring = active_floating_id == Some(tile.window().id());
                 tile.render(
@@ -4000,19 +4031,17 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn ignored_floating_window_under(&self, pos: Point<f64, Logical>) -> Option<(&W, HitType)> {
-        if !self.is_floating_visible() {
-            return None;
-        }
+        self.ignored_floating_tiles_in_grid()
+            .find_map(|(tile, tile_pos)| HitType::hit_tile(tile, tile_pos, pos))
+    }
 
-        self.floating
-            .tiles_with_render_positions()
-            .find_map(|(tile, tile_pos)| {
-                if !self.tile_ignores_grid_overview(tile) {
-                    return None;
-                }
-
-                HitType::hit_tile(tile, tile_pos, pos)
-            })
+    fn ignored_floating_tiles_in_grid(
+        &self,
+    ) -> impl Iterator<Item = (&Tile<W>, Point<f64, Logical>)> {
+        self.floating_tiles_with_render_positions(FloatingPart::AlwaysOnTop)
+            .chain(self.floating_tiles_with_render_positions(FloatingPart::Normal))
+            .filter(|(tile, _, visible)| *visible && self.tile_ignores_grid_overview(tile))
+            .map(|(tile, pos, _)| (tile, pos))
     }
 
     pub fn fullscreen_window_above_top_layer(&self) -> Option<&W> {
@@ -4033,6 +4062,10 @@ impl<W: LayoutElement> Workspace<W> {
             self.floating_is_active,
             FloatingActive::Yes | FloatingActive::NoButRaised
         ) || self.fullscreen_window_above_top_layer().is_none()
+    }
+
+    fn is_floating_part_visible(&self, part: FloatingPart) -> bool {
+        part == FloatingPart::AlwaysOnTop || self.is_floating_visible()
     }
 
     pub fn store_unmap_snapshot_if_empty(
@@ -4076,6 +4109,14 @@ impl<W: LayoutElement> Workspace<W> {
         window: &W::Id,
         blocker: TransactionBlocker,
     ) {
+        // 已隐藏的最小化窗口没有可关闭的画面；总览中的可见缩略图仍沿用关闭动画。
+        if self.has_minimized_window(window)
+            && !self.is_grid_overview_open()
+            && !self.is_grid_overview_animation()
+        {
+            return;
+        }
+
         let grid_target = {
             let go = self.grid_overview.as_ref().filter(|go| go.open);
             go.and_then(|go| {
@@ -4130,16 +4171,17 @@ impl<W: LayoutElement> Workspace<W> {
         }
     }
 
-    pub fn start_close_animation_for_tile(
+    pub(super) fn start_close_animation_for_tile(
         &mut self,
         renderer: &mut GlesRenderer,
         snapshot: TileRenderSnapshot,
         tile_size: Size<f64, Logical>,
         tile_pos: Point<f64, Logical>,
         blocker: TransactionBlocker,
+        part: FloatingPart,
     ) {
         self.floating
-            .start_close_animation_for_tile(renderer, snapshot, tile_size, tile_pos, blocker);
+            .start_close_animation_for_tile(renderer, snapshot, tile_size, tile_pos, blocker, part);
     }
 
     pub fn start_open_animation(&mut self, id: &W::Id) -> bool {
@@ -4192,7 +4234,16 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn window_under(&self, pos: Point<f64, Logical>) -> Option<(&W, HitType)> {
-        // This logic is consistent with tiles_with_render_positions().
+        // 平铺侧继续由 ScrollingSpace 处理标签栏命中，浮窗分组与绘制保持一致。
+        let floating_hit = |part| {
+            self.floating_tiles_with_render_positions(part)
+                .filter(|(_, _, visible)| *visible)
+                .find_map(|(tile, tile_pos, _)| HitType::hit_tile(tile, tile_pos, pos))
+        };
+        if let Some(hit) = floating_hit(FloatingPart::AlwaysOnTop) {
+            return Some(hit);
+        }
+
         let tiles_above_floating = self.tiles_above_floating();
         if tiles_above_floating {
             if let Some(rv) = self.scrolling.window_under(pos, self.above_floating_part()) {
@@ -4200,15 +4251,8 @@ impl<W: LayoutElement> Workspace<W> {
             }
         }
 
-        if self.is_floating_visible() {
-            if let Some(rv) = self
-                .floating
-                .tiles_with_render_positions()
-                .filter(|(tile, _)| !tile.window().is_minimized())
-                .find_map(|(tile, tile_pos)| HitType::hit_tile(tile, tile_pos, pos))
-            {
-                return Some(rv);
-            }
+        if let Some(hit) = floating_hit(FloatingPart::Normal) {
+            return Some(hit);
         }
 
         let part = if tiles_above_floating {
@@ -4220,11 +4264,24 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn resize_edges_under(&self, pos: Point<f64, Logical>) -> Option<ResizeEdge> {
+        let (window, hit) = if self.is_grid_overview_open() {
+            self.ignored_floating_window_under(pos)
+        } else {
+            self.window_under(pos)
+        }?;
+        if matches!(
+            hit,
+            HitType::Activate {
+                is_tab_indicator: true
+            }
+        ) {
+            return None;
+        }
+
         self.tiles_with_render_positions()
             .find_map(|(tile, tile_pos, visible)| {
-                // This logic should be consistent with window_under() in when it returns Some vs.
-                // None.
-                if !visible {
+                // 使用点击已选定的窗口，避免总览缩略图或隐藏窗口抢走缩放方向。
+                if !visible || tile.window().id() != window.id() {
                     return None;
                 }
 

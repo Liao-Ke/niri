@@ -10,6 +10,7 @@ use smithay::backend::renderer::element::utils::{
 use smithay::output::Output;
 use smithay::utils::{Logical, Point, Rectangle, Size};
 
+use super::floating::FloatingPart;
 use super::grid_overview::GridDirection;
 use super::insert_hint_element::{InsertHintElement, InsertHintRenderElement};
 use super::scrolling::{Column, ColumnWidth};
@@ -2065,16 +2066,29 @@ impl<W: LayoutElement> Monitor<W> {
             }
         }
 
-        // Draw the remaining layers in passes for correct Z ordering during window movement
-        // between workspaces:
-        // - floating windows moving between workspaces
-        // - normal floating windows
-        // - scrolling windows moving between workspaces
-        // - normal scrolling windows
-        for pass in 1..5 {
+        enum Pass {
+            MovingFloating(FloatingPart),
+            AlwaysOnTop,
+            NormalFloating,
+            MovingScrolling,
+            Scrolling,
+        }
+
+        // 分组内沿用跨工作区的动画顺序，保证移动中的普通浮窗仍位于置顶组下方。
+        for pass in [
+            Pass::MovingFloating(FloatingPart::AlwaysOnTop),
+            Pass::AlwaysOnTop,
+            Pass::MovingFloating(FloatingPart::Normal),
+            Pass::NormalFloating,
+            Pass::MovingScrolling,
+            Pass::Scrolling,
+        ] {
             // Don't cull when drawing windows moving between workspaces so that windows moving to
             // workspaces off-screen will still render.
-            let cull = matches!(pass, 2 | 4);
+            let cull = matches!(
+                pass,
+                Pass::AlwaysOnTop | Pass::NormalFloating | Pass::Scrolling
+            );
 
             // Crop the elements to prevent them overflowing, currently visible during a workspace
             // switch.
@@ -2133,16 +2147,27 @@ impl<W: LayoutElement> Monitor<W> {
                 }
 
                 match pass {
-                    1 => {
+                    Pass::MovingFloating(part) => {
                         ws.render_floating(
                             ctx.r(),
                             xray_pos,
                             focus_ring,
                             RenderLayer::MovingBetweenWorkspaces,
+                            part,
                             push!(),
                         );
                     }
-                    2 => {
+                    Pass::AlwaysOnTop => {
+                        ws.render_floating(
+                            ctx.r(),
+                            xray_pos,
+                            focus_ring,
+                            RenderLayer::Normal,
+                            FloatingPart::AlwaysOnTop,
+                            push!(),
+                        );
+                    }
+                    Pass::NormalFloating => {
                         let insert_hint_loc = insert_hint_render_loc
                             .filter(|loc| loc.workspace == InsertWorkspace::Existing(ws.id()));
 
@@ -2171,6 +2196,7 @@ impl<W: LayoutElement> Monitor<W> {
                             xray_pos,
                             focus_ring,
                             RenderLayer::Normal,
+                            FloatingPart::Normal,
                             push!(),
                         );
 
@@ -2184,7 +2210,7 @@ impl<W: LayoutElement> Monitor<W> {
                             }
                         }
                     }
-                    3 => {
+                    Pass::MovingScrolling => {
                         ws.render_scrolling(
                             ctx.r(),
                             xray_pos,
@@ -2193,7 +2219,7 @@ impl<W: LayoutElement> Monitor<W> {
                             push!(),
                         );
                     }
-                    _ => {
+                    Pass::Scrolling => {
                         ws.render_scrolling(
                             ctx.r(),
                             xray_pos,

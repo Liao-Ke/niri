@@ -2837,6 +2837,22 @@ impl State {
                     self.niri.queue_redraw_all();
                 }
             }
+            Action::ToggleWindowAlwaysOnTop => {
+                self.niri.layout.toggle_window_always_on_top(None);
+                self.niri.queue_redraw_all();
+            }
+            Action::ToggleWindowAlwaysOnTopById(id) => {
+                let window = self
+                    .niri
+                    .layout
+                    .windows()
+                    .find(|(_, mapped)| mapped.id().get() == id);
+                let window = window.map(|(_, mapped)| mapped.window.clone());
+                if let Some(window) = window {
+                    self.niri.layout.toggle_window_always_on_top(Some(&window));
+                    self.niri.queue_redraw_all();
+                }
+            }
             Action::MoveWindowToFloating => {
                 self.niri.layout.set_window_floating(None, true);
                 // FIXME: granular

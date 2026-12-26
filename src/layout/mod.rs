@@ -255,6 +255,12 @@ pub trait LayoutElement {
     fn is_minimized(&self) -> bool;
     fn set_minimized(&mut self, minimized: bool);
 
+    /// 返回规则默认值与窗口手动覆盖合并后的置顶状态，仅在浮动布局生效。
+    fn is_always_on_top(&self) -> bool;
+
+    /// 设置窗口生命周期内的手动覆盖，迁移和规则重载不得清除此值。
+    fn set_always_on_top(&mut self, always_on_top: bool);
+
     /// Sets the xdg-toplevel suspended state hint on the window.
     ///
     /// Minimized windows are suspended so that clients stop rendering; the hint is lifted while
@@ -4095,6 +4101,50 @@ impl<W: LayoutElement> Layout<W> {
         workspace.expand_column_to_available_width();
     }
 
+    /// 切换指定窗口或当前窗口的置顶状态；平铺窗口复用转浮动流程。
+    pub fn toggle_window_always_on_top(&mut self, window: Option<&W::Id>) {
+        if window.is_some_and(|id| !self.has_window(id) || self.is_window_minimized(id)) {
+            return;
+        }
+
+        if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
+            if window.is_none() || window == Some(move_.tile.window().id()) {
+                let always_on_top = !move_.is_floating || !move_.tile.window().is_always_on_top();
+                move_.tile.window_mut().set_always_on_top(always_on_top);
+                self.set_window_floating(window, true);
+                return;
+            }
+        }
+
+        if let Some(window) = window {
+            if let Some(workspace) = self
+                .workspaces_mut()
+                .find(|workspace| workspace.has_window(window))
+            {
+                let snapshots = workspace.grid_window_visual_snapshots();
+                workspace.toggle_window_always_on_top(Some(window));
+                workspace.refresh_grid_overview_layout(snapshots);
+            }
+            return;
+        }
+
+        if self.grid_move_guard() {
+            if !self
+                .grid_focused_window_id()
+                .is_some_and(|id| self.is_window_minimized(&id))
+            {
+                self.run_grid_window_action(None, |workspace, window| {
+                    workspace.toggle_window_always_on_top(window);
+                });
+            }
+            return;
+        }
+
+        if let Some(workspace) = self.active_workspace_mut() {
+            workspace.toggle_window_always_on_top(None);
+        }
+    }
+
     pub fn toggle_window_floating(&mut self, window: Option<&W::Id>) {
         // Layout operations are no-ops for minimized windows.
         if let Some(id) = window {
@@ -6251,6 +6301,11 @@ impl<W: LayoutElement> Layout<W> {
                 };
                 let tile_pos = move_.tile_render_location(zoom);
                 let tile_size = move_.tile.tile_size();
+                let floating_part = if move_.is_floating {
+                    floating::FloatingPart::for_window(move_.tile.window())
+                } else {
+                    floating::FloatingPart::Normal
+                };
 
                 let output = move_.output.clone();
                 let pointer_pos_within_output = move_.pointer_pos_within_output;
@@ -6264,7 +6319,14 @@ impl<W: LayoutElement> Layout<W> {
                 let ws = &mut mon.workspaces[idx];
 
                 let tile_pos = tile_pos - ws_geo.loc;
-                ws.start_close_animation_for_tile(renderer, snapshot, tile_size, tile_pos, blocker);
+                ws.start_close_animation_for_tile(
+                    renderer,
+                    snapshot,
+                    tile_size,
+                    tile_pos,
+                    blocker,
+                    floating_part,
+                );
                 return;
             }
         }

@@ -140,6 +140,9 @@ pub struct Mapped {
     /// Whether this window is floating.
     is_floating: bool,
 
+    /// Manual override kept independently of rule refreshes and layout moves.
+    always_on_top_override: Option<bool>,
+
     /// Whether this window is a target of a window cast.
     is_window_cast_target: bool,
 
@@ -358,6 +361,7 @@ impl Mapped {
             is_focused: false,
             is_active_in_column: true,
             is_floating: false,
+            always_on_top_override: None,
             is_window_cast_target: false,
             #[cfg(feature = "agent")]
             agent_cursor: None,
@@ -1241,6 +1245,16 @@ impl LayoutElement for Mapped {
         let changed = self.is_floating != floating;
         self.is_floating = floating;
         self.need_to_recompute_rules |= changed;
+    }
+
+    fn is_always_on_top(&self) -> bool {
+        self.always_on_top_override
+            .or(self.rules.always_on_top)
+            .unwrap_or(false)
+    }
+
+    fn set_always_on_top(&mut self, always_on_top: bool) {
+        self.always_on_top_override = Some(always_on_top);
     }
 
     fn set_bounds(&self, bounds: Size<i32, Logical>) {

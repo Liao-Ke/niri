@@ -16,6 +16,7 @@ use smithay::utils::Rectangle;
 use super::*;
 use crate::render_helpers::{RenderIntent, RenderTarget};
 
+mod always_on_top;
 mod animations;
 mod fullscreen;
 mod scrolling_view;
@@ -44,6 +45,7 @@ struct TestWindowInner {
     sizing_mode: Cell<SizingMode>,
     is_windowed_fullscreen: Cell<bool>,
     is_pending_windowed_fullscreen: Cell<bool>,
+    always_on_top_override: Cell<Option<bool>>,
     is_minimized: Cell<bool>,
     preferred_scale: Cell<Option<f64>>,
     animate_next_configure: Cell<bool>,
@@ -100,6 +102,7 @@ impl TestWindow {
             sizing_mode: Cell::new(SizingMode::Normal),
             is_windowed_fullscreen: Cell::new(false),
             is_pending_windowed_fullscreen: Cell::new(false),
+            always_on_top_override: Cell::new(None),
             is_minimized: Cell::new(false),
             preferred_scale: Cell::new(None),
             animate_next_configure: Cell::new(false),
@@ -343,6 +346,17 @@ impl LayoutElement for TestWindow {
 
     fn set_minimized(&mut self, minimized: bool) {
         self.0.is_minimized.set(minimized);
+    }
+
+    fn is_always_on_top(&self) -> bool {
+        self.0
+            .always_on_top_override
+            .get()
+            .unwrap_or_else(|| self.rules().always_on_top.unwrap_or(false))
+    }
+
+    fn set_always_on_top(&mut self, always_on_top: bool) {
+        self.0.always_on_top_override.set(Some(always_on_top));
     }
 }
 
@@ -769,6 +783,10 @@ enum Op {
     },
     ExpandColumnToAvailableWidth,
     ToggleWindowFloating {
+        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
+        id: Option<usize>,
+    },
+    ToggleWindowAlwaysOnTop {
         #[proptest(strategy = "proptest::option::of(1..=5usize)")]
         id: Option<usize>,
     },
@@ -1597,6 +1615,10 @@ impl Op {
             Op::ToggleWindowFloating { id } => {
                 let id = id.filter(|id| layout.has_window(id));
                 layout.toggle_window_floating(id.as_ref());
+            }
+            Op::ToggleWindowAlwaysOnTop { id } => {
+                let id = id.filter(|id| layout.has_window(id));
+                layout.toggle_window_always_on_top(id.as_ref());
             }
             Op::SetWindowFloating { id, floating } => {
                 let id = id.filter(|id| layout.has_window(id));

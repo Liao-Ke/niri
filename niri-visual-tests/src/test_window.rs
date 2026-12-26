@@ -28,6 +28,7 @@ struct TestWindowInner {
     csd_shadow_width: i32,
     csd_shadow_buffer: SolidColorBuffer,
     minimized: bool,
+    always_on_top: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +57,7 @@ impl TestWindow {
                 csd_shadow_width: 0,
                 csd_shadow_buffer: SolidColorBuffer::new((0., 0.), [0., 0., 0., 0.3]),
                 minimized: false,
+                always_on_top: None,
             })),
             rules: ResolvedWindowRules::default(),
         }
@@ -137,6 +139,18 @@ impl LayoutElement for TestWindow {
 
     fn id(&self) -> &Self::Id {
         &self.id
+    }
+
+    fn is_always_on_top(&self) -> bool {
+        self.inner
+            .borrow()
+            .always_on_top
+            .or(self.rules.always_on_top)
+            .unwrap_or(false)
+    }
+
+    fn set_always_on_top(&mut self, always_on_top: bool) {
+        self.inner.borrow_mut().always_on_top = Some(always_on_top);
     }
 
     fn size(&self) -> Size<i32, Logical> {

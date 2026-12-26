@@ -31,6 +31,23 @@ use crate::window::ResolvedWindowRules;
 /// By how many logical pixels the directional move commands move floating windows.
 pub const DIRECTIONAL_MOVE_PX: f64 = 50.;
 
+/// 浮动窗口的层级；绘制、输入和关闭动画使用同一判定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FloatingPart {
+    AlwaysOnTop,
+    Normal,
+}
+
+impl FloatingPart {
+    pub fn for_window<W: LayoutElement>(window: &W) -> Self {
+        if window.is_always_on_top() {
+            Self::AlwaysOnTop
+        } else {
+            Self::Normal
+        }
+    }
+}
+
 /// Space for floating windows.
 #[derive(Debug)]
 pub struct FloatingSpace<W: LayoutElement> {
@@ -52,7 +69,7 @@ pub struct FloatingSpace<W: LayoutElement> {
     interactive_resize: Option<InteractiveResize<W>>,
 
     /// Windows in the closing animation.
-    closing_windows: Vec<ClosingWindow>,
+    closing_windows: Vec<(ClosingWindow, FloatingPart)>,
 
     /// View size for this space.
     view_size: Size<f64, Logical>,
@@ -252,7 +269,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
             tile.advance_animations();
         }
 
-        self.closing_windows.retain_mut(|closing| {
+        self.closing_windows.retain_mut(|(closing, _)| {
             closing.advance_animations();
             closing.are_animations_ongoing()
         });
@@ -263,7 +280,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
     }
 
     pub fn closing_windows(&self) -> impl Iterator<Item = &ClosingWindow> {
-        self.closing_windows.iter()
+        self.closing_windows.iter().map(|(closing, _)| closing)
     }
 
     pub fn are_transitions_ongoing(&self) -> bool {
@@ -322,6 +339,44 @@ impl<W: LayoutElement> FloatingSpace<W> {
             let pos = pos.to_physical_precise_round(scale).to_logical(scale);
             (tile, pos)
         })
+    }
+
+    /// 保留浮窗组内的原始顺序，避免聚焦普通浮窗时把它抬到置顶组上方。
+    pub(super) fn tiles_in_part(
+        &self,
+        part: FloatingPart,
+    ) -> impl Iterator<Item = (&Tile<W>, Point<f64, Logical>)> {
+        let has_always_on_top = self
+            .tiles
+            .iter()
+            .any(|tile| tile.window().is_always_on_top());
+        self.tiles_with_render_positions().filter(move |(tile, _)| {
+            if has_always_on_top {
+                self.part_for_window(tile.window()) == part
+            } else {
+                part == FloatingPart::Normal
+            }
+        })
+    }
+
+    fn part_for_window(&self, window: &W) -> FloatingPart {
+        if window.is_always_on_top() {
+            return FloatingPart::AlwaysOnTop;
+        }
+
+        // 浮窗始终按子窗在父窗前排序，因此一次向后扫描即可沿祖先链继承显示层级。
+        // 只继承同一浮动空间内的层级，不修改对话框的规则和手动开关。
+        let mut ancestor = window;
+        for tile in &self.tiles {
+            let parent = tile.window();
+            if ancestor.is_child_of(parent) {
+                if parent.is_always_on_top() {
+                    return FloatingPart::AlwaysOnTop;
+                }
+                ancestor = parent;
+            }
+        }
+        FloatingPart::Normal
     }
 
     pub fn tiles_with_render_positions_mut(
@@ -565,6 +620,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
         id: &W::Id,
         blocker: TransactionBlocker,
     ) {
+        let part = self.part_for_window(self.tiles[self.idx_of(id).unwrap()].window());
         let (tile, tile_pos) = self
             .tiles_with_render_positions_mut(false)
             .find(|(tile, _)| tile.window().id() == id)
@@ -576,7 +632,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
 
         let tile_size = tile.tile_size();
 
-        self.start_close_animation_for_tile(renderer, snapshot, tile_size, tile_pos, blocker);
+        self.start_close_animation_for_tile(renderer, snapshot, tile_size, tile_pos, blocker, part);
     }
 
     pub fn start_close_animation_for_window_at(
@@ -587,6 +643,10 @@ impl<W: LayoutElement> FloatingSpace<W> {
         tile_pos: Point<f64, Logical>,
         blocker: TransactionBlocker,
     ) {
+        let Some(idx) = self.idx_of(id) else {
+            return;
+        };
+        let part = self.part_for_window(self.tiles[idx].window());
         let Some(snapshot) = self
             .tiles_with_render_positions_mut(false)
             .find(|(tile, _)| tile.window().id() == id)
@@ -595,7 +655,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
             return;
         };
 
-        self.start_close_animation_for_tile(renderer, snapshot, tile_size, tile_pos, blocker);
+        self.start_close_animation_for_tile(renderer, snapshot, tile_size, tile_pos, blocker, part);
     }
 
     pub fn activate_window_without_raising(&mut self, id: &W::Id) -> bool {
@@ -628,13 +688,14 @@ impl<W: LayoutElement> FloatingSpace<W> {
         self.data.insert(to_idx, data);
     }
 
-    pub fn start_close_animation_for_tile(
+    pub(super) fn start_close_animation_for_tile(
         &mut self,
         renderer: &mut GlesRenderer,
         snapshot: TileRenderSnapshot,
         tile_size: Size<f64, Logical>,
         tile_pos: Point<f64, Logical>,
         blocker: TransactionBlocker,
+        part: FloatingPart,
     ) {
         let anim = Animation::new(
             self.clock.clone(),
@@ -656,7 +717,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
         );
         match res {
             Ok(closing) => {
-                self.closing_windows.push(closing);
+                self.closing_windows.push((closing, part));
             }
             Err(err) => {
                 warn!("error creating a closing window animation: {err:?}");
@@ -1124,15 +1185,16 @@ impl<W: LayoutElement> FloatingSpace<W> {
         true
     }
 
-    pub fn render<R: NiriRenderer>(
+    pub(super) fn render<R: NiriRenderer>(
         &self,
         mut ctx: RenderCtx<R>,
         xray_pos: XrayPos,
         focus_ring: bool,
         layer: RenderLayer,
+        part: FloatingPart,
         push: &mut dyn FnMut(FloatingSpaceRenderElement<R>),
     ) {
-        for (tile, tile_pos) in self.tiles_with_render_positions() {
+        for (tile, tile_pos) in self.tiles_in_part(part) {
             // Skip tiles belonging to a different render layer, and minimized tiles.
             if layer.is_normal() == tile.is_moving_between_workspaces()
                 || tile.window().is_minimized()
@@ -1155,14 +1217,18 @@ impl<W: LayoutElement> FloatingSpace<W> {
     /// Renders the closing windows, which go on top of the other windows.
     ///
     /// FIXME: I guess this should rather preserve the stacking order when the window is closed.
-    pub fn render_closing_windows<R: NiriRenderer>(
+    pub(super) fn render_closing_windows<R: NiriRenderer>(
         &self,
         mut ctx: RenderCtx<R>,
         view_rect: Rectangle<f64, Logical>,
+        part: FloatingPart,
         push: &mut dyn FnMut(FloatingSpaceRenderElement<R>),
     ) {
         let scale = Scale::from(self.scale);
-        for closing in self.closing_windows.iter().rev() {
+        for (closing, closing_part) in self.closing_windows.iter().rev() {
+            if *closing_part != part {
+                continue;
+            }
             if let Some(elem) = closing.render(ctx.as_gles(), view_rect, scale) {
                 push(elem.into());
             }

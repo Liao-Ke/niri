@@ -82,6 +82,9 @@ pub struct ResolvedWindowRules {
     /// Whether to lock the mouse inside this window while it is focused.
     pub grab_mouse_when_focused: Option<bool>,
 
+    /// Default always-on-top state unless manually overridden.
+    pub always_on_top: Option<bool>,
+
     /// Extra bound on the minimum window width.
     pub min_width: Option<u16>,
     /// Extra bound on the minimum window height.
@@ -292,6 +295,10 @@ impl ResolvedWindowRules {
 
                 if let Some(x) = rule.grab_mouse_when_focused {
                     resolved.grab_mouse_when_focused = Some(x);
+                }
+
+                if let Some(always_on_top) = rule.always_on_top {
+                    resolved.always_on_top = Some(always_on_top);
                 }
 
                 if let Some(x) = rule.min_width {

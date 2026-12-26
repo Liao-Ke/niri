@@ -1445,6 +1445,62 @@ mod tests {
     }
 
     #[test]
+    fn always_on_top_rule_parses_optional_bool() {
+        let config = Config::parse_mem(
+            r#"
+            window-rule {}
+            window-rule { always-on-top true; }
+            window-rule { always-on-top false; }
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            config
+                .window_rules
+                .iter()
+                .map(|rule| rule.always_on_top)
+                .collect::<Vec<_>>(),
+            vec![None, Some(true), Some(false)],
+        );
+    }
+
+    #[test]
+    fn always_on_top_rule_rejects_invalid_values() {
+        for rule in [
+            "always-on-top",
+            "always-on-top null",
+            "always-on-top 1",
+            r#"always-on-top "true""#,
+            "always-on-top true false",
+        ] {
+            let text = format!("window-rule {{ {rule}; }}");
+            assert!(Config::parse_mem(&text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn always_on_top_bind_parses() {
+        let config = Config::parse_mem(
+            r#"
+            binds {
+                Mod+Ctrl+T repeat=false { toggle-window-always-on-top; }
+            }
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(config.binds.0.len(), 1);
+        let bind = &config.binds.0[0];
+        assert_eq!(bind.key, "Mod+Ctrl+T".parse().unwrap());
+        assert!(!bind.repeat);
+        assert_eq!(
+            bind.action,
+            BoundAction::Press(Action::ToggleWindowAlwaysOnTop),
+        );
+    }
+
+    #[test]
     fn parse_on_xdg_activate() {
         let parsed = do_parse(
             r#"
@@ -2785,6 +2841,7 @@ mod tests {
                         Ignore,
                     ),
                     grab_mouse_when_focused: None,
+                    always_on_top: None,
                     min_width: None,
                     min_height: None,
                     max_width: None,

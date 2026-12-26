@@ -340,8 +340,7 @@ fn mod_right_drag_on_grid_cell_doesnt_resize() {
     window.commit();
     f.double_roundtrip(id);
 
-    // Pick a point on the grid cell that is also on the hidden window in the scrolling layout,
-    // so that it has resize edges there.
+    // 取同时落在预览和原窗口边缘三分区内的点；缩放查询现在会直接排除总览缩略图。
     let niri = f.niri();
     let ws = niri.layout.active_workspace().unwrap();
     let (tile, tile_pos, _) = ws
@@ -354,17 +353,18 @@ fn mod_right_drag_on_grid_cell_doesnt_resize() {
         for x in (0..tile_size.w as i32).step_by(5) {
             let p = tile_pos + Point::from((x as f64, y as f64));
             let under = niri.window_under(p).is_some_and(|m| m.window == tiled);
-            if under
-                && ws
-                    .resize_edges_under(p)
-                    .is_some_and(|edges| !edges.is_empty())
-            {
+            let in_edge_region = (x as f64) < tile_size.w / 3.
+                || tile_size.w * 2. / 3. < x as f64
+                || (y as f64) < tile_size.h / 3.
+                || tile_size.h * 2. / 3. < y as f64;
+            if under && in_edge_region {
                 pos = Some(p);
                 break 'outer;
             }
         }
     }
     let pos = pos.expect("no point with resize edges on the grid cell");
+    assert_eq!(ws.resize_edges_under(pos), None);
     f.niri_state().move_cursor(pos);
 
     // Grid cells are scaled previews: Mod+RMB used to start a resize with the edges of the

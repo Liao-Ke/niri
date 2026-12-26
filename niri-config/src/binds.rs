@@ -531,6 +531,9 @@ pub enum Action {
     ToggleWindowFloating,
     #[knuffel(skip)]
     ToggleWindowFloatingById(u64),
+    ToggleWindowAlwaysOnTop,
+    #[knuffel(skip)]
+    ToggleWindowAlwaysOnTopById(u64),
     MoveWindowToFloating,
     #[knuffel(skip)]
     MoveWindowToFloatingById(u64),
@@ -965,6 +968,10 @@ impl From<niri_ipc::Action> for Action {
             niri_ipc::Action::ToggleWindowFloating { id: None } => Self::ToggleWindowFloating,
             niri_ipc::Action::ToggleWindowFloating { id: Some(id) } => {
                 Self::ToggleWindowFloatingById(id)
+            }
+            niri_ipc::Action::ToggleWindowAlwaysOnTop { id: None } => Self::ToggleWindowAlwaysOnTop,
+            niri_ipc::Action::ToggleWindowAlwaysOnTop { id: Some(id) } => {
+                Self::ToggleWindowAlwaysOnTopById(id)
             }
             niri_ipc::Action::MoveWindowToFloating { id: None } => Self::MoveWindowToFloating,
             niri_ipc::Action::MoveWindowToFloating { id: Some(id) } => {
@@ -1547,6 +1554,21 @@ impl FromStr for Key {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn always_on_top_ipc_action_maps_to_config_action() {
+        assert_eq!(
+            Action::from(niri_ipc::Action::ToggleWindowAlwaysOnTop { id: None }),
+            Action::ToggleWindowAlwaysOnTop,
+        );
+
+        for id in [0, 42, u64::MAX] {
+            assert_eq!(
+                Action::from(niri_ipc::Action::ToggleWindowAlwaysOnTop { id: Some(id) }),
+                Action::ToggleWindowAlwaysOnTopById(id),
+            );
+        }
+    }
 
     #[test]
     fn parse_xf86_screensaver() {

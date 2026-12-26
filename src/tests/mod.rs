@@ -5,6 +5,7 @@ mod fixture;
 mod server;
 mod test_input_backend;
 
+mod always_on_top;
 mod animations;
 mod binds;
 mod confine_mouse;
